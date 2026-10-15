@@ -31,3 +31,5 @@ ehthumbs.db
 
 docs/MR/*
 .env.production.*
+
+**/.claude/settings.local.json
