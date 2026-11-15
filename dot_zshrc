@@ -10,11 +10,12 @@ REPORTTIME=3                # 3秒以上かかった処理は詳細表示
 
 export PATH=$HOME/local/bin:$PATH
 export PATH="$HOME/.local/bin:$PATH"
-export PATH="/usr/local/opt/libpq/bin:$PATH"
+export PATH="$(brew --prefix libpq)/bin:$PATH"
+export PATH="$(brew --prefix curl)/bin:$PATH"
 
-export LDFLAGS="-L$(brew --prefix libpq)/lib"
-export CPPFLAGS="-I$(brew --prefix libpq)/include"
-export PKG_CONFIG_PATH="$(brew --prefix libpq)/lib/pkgconfig"
+export LDFLAGS="-L$(brew --prefix libpq)/lib -L$(brew --prefix curl)/lib "
+export CPPFLAGS="-I$(brew --prefix libpq)/include -I$(brew --prefix curl)/include"
+export PKG_CONFIG_PATH="$(brew --prefix libpq)/jlib/pkgconfig:$(brew --prefix curl)/lib/pkgconfig"
 
 export LESS='-R'
 export LESSOPEN="| /opt/homebrew/bin/highlight %s --out-format xterm256 -l --force -s base16/ashes --no-trailing-nl"
