@@ -10,8 +10,8 @@
    - 機密情報が必要な変更は `../secure-dotfiles` で扱ってください。
 
 2. **XDG Base Directory を優先する**
-   - XDG で表現できるものは、可能な限り `home/` ではなく `config/` 配下で管理してください。
-   - `config/` は `XDG_CONFIG_HOME`（通常は `~/.config`）向けです。
+   - XDG で表現できるものは、可能な限り `dot_*` ではなく `dot_config/` 配下で管理してください。
+   - `dot_config/` は `XDG_CONFIG_HOME`（通常は `~/.config`）向けです。
 
 3. **定義を同期する**
    - bootstrap の挙動を変えたら、`README.md` も更新してください。
@@ -21,6 +21,10 @@
 
 5. **macOS 前提で考える**
    - 明確なガードがない OS 依存変更は避けてください。
+
+6. **Claude Code の設定は `dot_claude/` で管理する**
+   - `dot_claude/` には `CLAUDE.md`、`RTK.md`、自作のスキル（`skills/xdev`）、`statusline.sh` を置いています。
+   - `~/.claude/settings.json` は Claude Code 自身が書き換えるので、このリポジトリでは管理しません。
 
 ## 検証
 

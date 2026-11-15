@@ -10,6 +10,7 @@
 ## 構成
 
 - `dot_*`, `dot_config/`, `Brewfile` — `chezmoi` が `$HOME` / `~/.config` に反映する公開設定
+- `dot_claude/` — `chezmoi` が `~/.claude` に反映する Claude Code の指示ファイル、自作スキル、statusline のスクリプト（`settings.json` は管理しない）
 - `.chezmoiexternal.toml` — 外部リポジトリや配布物を `chezmoi` externals として同期する定義
 - `scripts/bootstrap.sh` — 新しい macOS マシン向け初期セットアップ
 - `docs/` — 補足メモ
