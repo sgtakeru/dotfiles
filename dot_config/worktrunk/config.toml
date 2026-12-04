@@ -1,0 +1,2 @@
+[projects."github.com/nhk-cgvfx-dev/TORCH-backend"]
+worktree-path = "{{ repo_path }}/.worktrees/{{ branch | sanitize }}"
