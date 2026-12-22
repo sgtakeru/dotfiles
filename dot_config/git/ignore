@@ -34,3 +34,5 @@ docs/MR/*
 **/.claude/settings.local.json
 
 .yomiyasu
+
+.worktrees/
