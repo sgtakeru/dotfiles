@@ -45,11 +45,11 @@ chezmoi apply --source ~/local/src/github.com/sgtakeru/dotfiles
 chezmoi apply --source ~/local/src/github.com/sgtakeru/dotfiles
 ```
 
-tmux plugin manager (`tpm`) `chezmoi` external として同期します。
+tmux plugin manager (`tpm`) は `chezmoi` external として同期します。
 
-`chezmoi` 導入時の変更内容は [docs/chezmoi-migration.md](/Users/shigemori/local/src/github.com/sgtakeru/dotfiles/docs/chezmoi-migration.md) にまとめています。
+`chezmoi` 導入時の変更内容は [docs/chezmoi-migration.md](docs/chezmoi-migration.md) にまとめています。
 
-`chezmoi` の普段使いのコマンドは [docs/chezmoi-cheatsheet.md](/Users/shigemori/local/src/github.com/sgtakeru/dotfiles/docs/chezmoi-cheatsheet.md) にまとめています。
+`chezmoi` の普段使いのコマンドは [docs/chezmoi-cheatsheet.md](docs/chezmoi-cheatsheet.md) にまとめています。
 
 > 詳しい運用ルールは `AGENTS.md` を参照してください。
 
