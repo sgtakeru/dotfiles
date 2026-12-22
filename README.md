@@ -52,3 +52,20 @@ tmux plugin manager (`tpm`) `chezmoi` external として同期します。
 `chezmoi` の普段使いのコマンドは [docs/chezmoi-cheatsheet.md](/Users/shigemori/local/src/github.com/sgtakeru/dotfiles/docs/chezmoi-cheatsheet.md) にまとめています。
 
 > 詳しい運用ルールは `AGENTS.md` を参照してください。
+
+### Claude Code に pstack を入れる
+
+[pstack](https://github.com/cursor/plugins/tree/main/pstack) は Claude Code のプラグインです。プラグインの設定が入る `~/.claude/settings.json` はこのリポジトリで管理していないため、新しい端末では Claude Code で次のコマンドを実行してください。
+
+```text
+/plugin marketplace add cursor/plugins
+/plugin install pstack@cursor-plugins
+```
+
+スキルは `/pstack:interrogate` のように手動で呼び出します。
+
+自動更新は既定でオフです。更新するときは、ターミナルで次のコマンドを実行してください。
+
+```sh
+claude plugin update pstack@cursor-plugins
+```
