@@ -1,6 +1,6 @@
 ---
 name: herdr-delegate
-description: herdr で依頼ごとにタブを作り、opus の Claude に実装と検証を頼む。分散処理、データの移行、外部とのインターフェースの変更では、実装の前に同じタブの Codex に設計をレビューしてもらう。動作が変わる場合、影響が不明な場合、利用者が希望する場合は同じタブの Codex に検証の抜けを確かめてもらい、確認した問題を直して push と PR の作成まで進める。PR にレビューのコメントが付いたら、前回のセッションを新しいタブで再開して直す。利用者が /herdr-delegate と呼んだとき、または「herdr で別の claude に頼んで」「別のタブで並列に実装して」「PR のコメントに対応して」と頼んだときに使う。
+description: herdr で依頼ごとにタブを作り、別の Claude に実装から検証、push、PR の作成まで任せる。PR に付いたレビューのコメントへの対応も任せる。利用者が /herdr-delegate と呼んだとき、または「herdr で別の claude に頼んで」「別のタブで並列に実装して」「PR のコメントに対応して」と頼んだときに使う。
 ---
 
 # herdr-delegate
@@ -51,7 +51,7 @@ F=$(git rev-parse --path-format=absolute --git-common-dir)/herdr-delegate.md
 - 状況のファイルがあれば、`herdr agent list | jq -r '.result.agents[] | [.tab_id,.pane_id,.agent_status] | @tsv'`、`git worktree list`、`gh pr list --author @me --json number,headRefName` と突き合わせ、閉じたタブやマージされた PR の記録を直す。
 - herdr のコマンドの書き方が不明なときは、該当の `herdr <group> <command> --help` や `herdr --skill` の必要な箇所を確認する。素の `herdr` は TUI を開くので実行しない。
 - 依頼ごとに、短い名前（例: `issue123-fix`）とブランチの名前を決める。短い名前はタブの名前とエージェントの名前の両方に使う。`-review` を付けても32文字以内になるように、短い名前は `[a-z][a-z0-9_-]{0,24}` に合わせる。
-- Bash のシェルは zsh なので、引用符で囲まない `$x` は単語に分かれない。`set -- $x` や `for x in "a b"` で値を分けて使うと、`--cwd` などに値がまるごと入る。タブや pane を作るコマンドには値を直に書く。作った後は `herdr pane get <pane> | jq -r .result.pane.cwd` で作業フォルダを確かめる。作業フォルダがホームのフォルダのまま Claude を起動したことがある。
+- Bash のシェルは zsh なので、引用符で囲まない `$x` は単語に分かれない。`set -- $x` や `for x in "a b"` で値を分けて使うと、`--cwd` などに値がまるごと入る。タブや pane を作るコマンドには値を直に書く。作った後は `herdr pane get <pane> | jq -r .result.pane.cwd` で作業フォルダを確かめ、対象の worktree でなければ Claude を起動しない。ホームのフォルダのままだと、依頼先の Claude が対象のリポジトリの外で動く。
 
 ## 1. worktree とタブを作る
 
@@ -59,11 +59,11 @@ F=$(git rev-parse --path-format=absolute --git-common-dir)/herdr-delegate.md
 
 worktree を分けても、決まった一時フォルダを使うテストは、確認のコマンドを同時に流すとぶつかる（例: テストが `/tmp` の下の決まったフォルダに書き込む）。並べるときは、依頼文に「関係のないテストが落ちたら、そのテストを単独で流して通ることを確かめ、ほかの worktree の確認が終わってから流し直す」と書く。
 
-worktree の置き場所は、先に worktrunk の設定（`~/.config/worktrunk/config.toml` の `worktree-path`。プロジェクトごとの `[projects."<ホスト>/<owner>/<repo>"]` を含む）を見て、そのとおりにする（`{{ repo_path }}/.worktrees/{{ branch | sanitize }}` なら、リポジトリの下の `.worktrees/<ブランチの / を - にしたもの>`）。設定がなければ `../<リポジトリ>.<ブランチの / を - にしたもの>` にする。
+worktree の置き場所は、先に worktrunk の設定（`~/.config/worktrunk/config.toml` の `worktree-path`。プロジェクトごとの `[projects."<ホスト>/<owner>/<repo>"]` を含む）を見て、そのとおりにする（`{{ repo_path }}/.worktrees/{{ branch | sanitize }}` なら、リポジトリの下の `.worktrees/<ブランチの / を - にしたもの>`）。設定がなければ `../<リポジトリ>.<ブランチの / を - にしたもの>` にする。 `--no-track` を付け、ブランチの上流を `origin/main` にしない（`push.default` が `tracking` だと、push が `main` に向かう）。最初の push は `git push -u origin <ブランチ>` で行う。
 
 ```bash
 git fetch -q origin
-git worktree add -q -b <ブランチ> <worktree の置き場所> origin/main
+git worktree add -q --no-track -b <ブランチ> <worktree の置き場所> origin/main
 herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd <worktree の絶対パス> --label <短い名前> --no-focus
 ```
 
@@ -86,7 +86,7 @@ REPORT=$(mktemp -t herdr-result)
 herdr agent start <短い名前> --kind claude --pane <実装の pane> --timeout 60000 -- --model opus
 ```
 
-「依頼のプロンプトは haiku で」は依頼文の推敲を指す。実装は opus に頼む。AI への指示は yomiyasu に通さない。
+実装は opus に頼む。AI への指示は yomiyasu に通さない。
 
 ## 3. 完了を待つ
 

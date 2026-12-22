@@ -13,7 +13,8 @@ the rewrite, so do not add `rtk` yourself; its absence there does not mean
 rtk is off.
 
 The hook leaves these unrewritten, so their output is not condensed:
-- commands with a pipe (`gh pr list | head`)
+- some commands with a pipe (`gh pr list | head`, `cat file | head`); `ls`,
+  `git log` and `grep` are rewritten even in a pipe
 - `gh ... --json`
 - `sed -n`
 - the command inside `aws-vault exec ... --`
