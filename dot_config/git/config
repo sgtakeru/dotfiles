@@ -73,3 +73,7 @@
   directory = /app
 [http]
   sslCAInfo = /opt/homebrew/etc/ca-certificates/cert.pem
+[credential "https://github.com"]
+	useHttpPath = true
+	helper =
+	helper = "!f() {\n  test \"$1\" = get || return 0\n  user=$(sed -n 's/^username=//p')\n  user=${user:-sgtakeru}\n  unset GH_TOKEN GITHUB_TOKEN\n  token=$(gh auth token --hostname github.com --user \"$user\") || return 1\n  printf 'username=%s\\npassword=%s\\n' \"$user\" \"$token\"\n}; f"
