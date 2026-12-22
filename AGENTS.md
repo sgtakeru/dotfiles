@@ -23,7 +23,7 @@
    - 明確なガードがない OS 依存変更は避けてください。
 
 6. **Claude Code の設定は `dot_claude/` で管理する**
-   - `dot_claude/` には `CLAUDE.md`、`RTK.md`、自作のスキル（`skills/xdev`、`skills/herdr-delegate`、`skills/obsidian-daily`）、`statusline.sh` を置いています。
+   - `dot_claude/` には `CLAUDE.md`、`RTK.md`、自作のスキル（`skills/herdr-delegate`、`skills/obsidian-daily`、`skills/distributed-design`）、`statusline.sh` を置いています。
    - `~/.claude/settings.json` は Claude Code 自身が書き換えるので、このリポジトリでは管理しません。
 
 ## 検証
