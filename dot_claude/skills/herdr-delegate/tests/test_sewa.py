@@ -714,6 +714,34 @@ class Picking(Ui):
         os.write(fd, b" ")
         self.until(fd, lambda t: "覚え書き" not in t and self.picked(t) == "job")
 
+    def test_details_use_wide_width(self):
+        text = "x" * 150
+        self.run_("set", "ask1", "note=" + text)
+        for columns, shown in ((100, False), (240, True)):
+            _, fd = self.open(columns=columns, rows=60)
+            self.until(fd, lambda t: self.picked(t) == "ask1")
+            os.write(fd, b" ")
+            page = self.until(fd, lambda t: "最近の変化" in t)
+            self.assertEqual("→ " + text in page, shown)
+
+    def test_details_give_spare_width_to_long_old_value(self):
+        text = "x" * 150
+        self.run_("set", "ask1", "note=" + text)
+        self.run_("set", "ask1", "note=y")
+        _, fd = self.open(columns=240, rows=60)
+        self.until(fd, lambda t: self.picked(t) == "ask1")
+        os.write(fd, b" ")
+        self.until(fd, lambda t: "note: " + text + " → y" in t)
+
+    def test_details_open_quickly_with_long_value(self):
+        self.run_("set", "ask1", "note=" + "x" * 20000)
+        self.run_("set", "ask1", "note=y")
+        _, fd = self.start()
+        began = time.time()
+        os.write(fd, b" ")
+        self.until(fd, lambda t: "最近の変化" in t)
+        self.assertLess(time.time() - began, 3)
+
     def test_details_fit_narrow_width(self):
         self.run_("set", "ask1", "note=" + "長い説明 mixed text " * 9)
         _, fd = self.open(columns=24, rows=50)
@@ -933,9 +961,12 @@ class Dopa(Ui):
         _, fd = Ui.open.__get__(self)()
         self.until(fd, lambda t: "CI 成功 2/2" in t)
         os.write(fd, b"d")
-        self.until(fd, lambda t: "SCORE" in t and "CI 成功 2/2" in t)
+        page = self.until(fd, lambda t: "SCORE" in t and "CI 成功 2/2" in t)
+        self.assertIn("q 終了 · r 更新", page)
+        self.assertNotIn("ふつう", page)
         os.write(fd, b"d")
-        self.until(fd, lambda t: "SCORE" not in t and "依頼の一覧" in t)
+        page = self.until(fd, lambda t: "SCORE" not in t and "依頼の一覧" in t)
+        self.assertNotIn("ドパガキ", page)
 
     def test_colors_move_without_changes(self):
         self.prs(pr(1), pr(2))

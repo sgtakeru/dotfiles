@@ -632,9 +632,20 @@ CI_STATES = {"SUCCESS": "CI 成功", "FAILURE": "CI 失敗", "ERROR": "CI 失敗
 REVIEWS = {"APPROVED": "承認済み", "CHANGES_REQUESTED": "変更の依頼", "REVIEW_REQUIRED": "レビュー待ち"}
 
 
-def details(row, live, events):
-    """一覧に出ていない情報を、1行ずつ返す。"""
-    out = []
+def cut(text, width):
+    used, end = 0, 0
+    for i, c in enumerate(text):
+        used += char_width(c)
+        if used > width:
+            return text[:end] + "…"
+        if used < width:
+            end = i + 1
+    return text
+
+
+def details(row, live, events, width):
+    """一覧に出ていない情報を、1行ずつ返す。変化の前後の値は、合わせて1行の幅に切り詰める。"""
+    out, room = [], max(120, width - 40)
     for label, key in (("結果", "result"), ("メモ", "note"), ("ブランチ", "branch"), ("worktree", "worktree"),
                        ("タブ", "tab"), ("セッション", "session")):
         found = [plain(x) for x in (row[key] or "").splitlines() if plain(x)]
@@ -652,10 +663,12 @@ def details(row, live, events):
         else:
             out.append("#%d: GitHub 未取得" % n)
         out.append("  https://github.com/%s/pull/%d" % (row["repo"], n))
-    short = lambda x: x if len(x) <= 60 else x[:59] + "…"
     out += ["最近の変化:"] if events else []
-    out += ["  %s [%s] %s: %s → %s" % (e["at"][5:16].replace("-", "/").replace("T", " "), e["who"], e["field"], short(plain(e["old"] or "-")),
-                                       short(plain(e["new"] or "-"))) for e in events]
+    for e in events:
+        old, new = plain(e["old"] or "-"), plain(e["new"] or "-")
+        old = cut(old, max(room // 2, room - text_width(new)))
+        new = cut(new, room - text_width(old))
+        out.append("  %s [%s] %s: %s → %s" % (e["at"][5:16].replace("-", "/").replace("T", " "), e["who"], e["field"], old, new))
     return out or ["ほかの情報はない"]
 
 
@@ -702,7 +715,7 @@ def render(rows, live, agents, status, width, look=PLAIN, extra=(), usage=(), op
             for flag in item.get("flags", []):
                 out += [[("alert", x)] for x in wrap("    " + look["flag"] + plain(flag), inner, "      ")]
             if item["task"] in (opened or ()):
-                for text in details(row, live, (events or {}).get(item["task"], [])):
+                for text in details(row, live, (events or {}).get(item["task"], []), inner):
                     out += [[("", x)] for x in wrap("    " + text, inner, "      ")]
             blocks.append({"task": item["task"], "section": key, "start": start, "end": len(out), "reveal": reveal})
             reveal = len(out)
@@ -918,7 +931,7 @@ def usage_cell(window, bar, until):
     return "alert" if window["used"] >= 80 else "", text
 
 
-def usage_lines(feeds, width, bars=(10, 5)):
+def usage_lines(feeds, width, bars=(30, 25, 20, 15, 10, 5)):
     """列の幅を固定して左右に並べる。入らなければ、棒、時刻の順に省く。"""
     for bar, until in [(b, True) for b in bars] + [(0, True), (5, False), (0, False)]:
         column = max(6, (bar + 1 if bar else 0) + 4 + (13 if until else 0))
@@ -1005,8 +1018,7 @@ class Board:
         status += [feed.status("GitHub " + repo.split("/")[-1]) for repo, feed in repos.items()]
         live = {repo: feed.value or {} for repo, feed in repos.items()}
         rows, _, events = self.db.value or ([], {}, {})
-        usage = usage_lines([(name, feed) for name, feed, _ in self.usage], width,
-                            (30, 25, 20, 15, 10, 5) if self.dopa else (10, 5))
+        usage = usage_lines([(name, feed) for name, feed, _ in self.usage], width)
         if not self.dopa:
             return render(rows, live, self.herdr.value, status, width, usage=usage, opened=opened, events=events)
         extra = self.party.watch(rows, live) if self.db.value else []
@@ -1126,7 +1138,7 @@ class Screen:
 
     def guide(self):
         place = "%d/%d · " % (self.index + 1, len(self.blocks)) if self.blocks else ""
-        return place + "↑↓ 選択 · Space 詳細 · Enter 移動 · Tab 分類 · q 終了 · r 更新 · d " + ("ふつう" if self.board.dopa else "ドパガキ")
+        return place + "↑↓ 選択 · Space 詳細 · Enter 移動 · Tab 分類 · q 終了 · r 更新"
 
     def settle(self):
         """並びが変わっても同じ依頼を選んだままにし、なくなったら同じ位置の依頼に替える。"""
