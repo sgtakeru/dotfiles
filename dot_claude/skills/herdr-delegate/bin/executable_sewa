@@ -1069,6 +1069,28 @@ def focus_pane(pane):
     return "pane %s は閉じられている" % pane if error.get("code") == "pane_not_found" else "移れない: %s" % error.get("message")
 
 
+def cmd_next(db, _):
+    """対応待ちの pane に移る。今の pane も対応待ちなら、その次に移る。"""
+    out, err = run(["herdr", "agent", "list"], 15)
+    if err:
+        raise UsageError("herdr: " + err)
+    try:
+        agents = json.loads(out)["result"]["agents"]
+        panes = [x["pane_id"] for x in agents if x["agent_status"] == "blocked"]
+        here = next((x["pane_id"] for x in agents if x.get("focused")), None)
+        live = {x["pane_id"] for x in agents}
+    except (ValueError, KeyError, TypeError) as e:
+        raise UsageError("herdr: 出力を読めない %r" % e)
+    panes += [r["pane"] for r in open_tasks(db)[0] if (r["needs"] or "").startswith("you:") and r["pane"] in live]
+    panes = list(dict.fromkeys(panes))
+    if not panes:
+        run(["herdr", "notification", "show", "対応待ちの pane はありません"], 10)
+        return
+    error = focus_pane(panes[(panes.index(here) + 1) % len(panes)] if here in panes else panes[0])
+    if error:
+        raise UsageError(error)
+
+
 KEYS = {"j": "down", "\x1b[B": "down", "\x1bOB": "down", "k": "up", "\x1b[A": "up", "\x1bOA": "up", "\t": "next", "\x1b[Z": "previous",
         " ": "detail", "\r": "go", "\n": "go", "\x1b[6~": "page_down", "\x1b[5~": "page_up", "q": "quit", "\x1b": "quit",
         "r": "reload", "d": "look"}
@@ -1220,6 +1242,7 @@ def main():
     q.add_argument("--dopa", action="store_true", help="派手な見た目で始める（画面では d で切り替え）")
     q.add_argument("--popup", action="store_true", help="Enter で pane に移ったら画面を閉じる（herdr のポップアップ用）")
     q.set_defaults(fn=cmd_ui)
+    s.add_parser("next", help="対応待ちの pane に移る。続けて実行すると次に移る").set_defaults(fn=cmd_next)
     q = s.add_parser("get", help="1件を全部出す")
     q.add_argument("task")
     q.set_defaults(fn=cmd_get)

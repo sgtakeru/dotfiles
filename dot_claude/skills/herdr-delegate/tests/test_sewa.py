@@ -1015,5 +1015,33 @@ class Wait(Case):
             self.assertEqual(len(f.readlines()), 1)
 
 
+class Next(Case):
+    def setUp(self):
+        super().setUp()
+        self.herdr = FakeHerdr(self.dir + "/h.sock", ("p1", "p2", "p3"))
+        self.addCleanup(self.herdr.server.close)
+        self.env["HERDR_SOCKET_PATH"] = self.dir + "/h.sock"
+
+    def focus(self, here=None, **status):
+        agents = [{"pane_id": k, "agent_status": v, "focused": k == here} for k, v in status.items()]
+        with open(self.dir + "/agents.json", "w") as f:
+            json.dump({"result": {"agents": agents}}, f)
+        self.run_("next")
+
+    def test_blocked_first_then_cycles_through_you(self):
+        self.run_("set", "job", "state=review", "needs=you: 見て")
+        self.run_("new", "gone", "repo=o/r", "pane=p9", "state=review", "needs=you: 見て")
+        now = {"p1": "idle", "p2": "blocked", "p3": "working"}
+        for here in ("p3", "p2", "p1"):
+            self.focus(here, **now)
+        self.assertEqual([p for _, p in self.herdr.asked], ["p2", "p1", "p2"])
+
+    def test_nothing_waiting_says_so(self):
+        self.focus("p1", p1="working")
+        self.assertEqual(self.herdr.asked, [])
+        with open(self.dir + "/notify") as f:
+            self.assertIn("対応待ちの pane はありません", f.read())
+
+
 if __name__ == "__main__":
     unittest.main()

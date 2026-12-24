@@ -44,6 +44,13 @@ width = "98%"
 height = "90%"
 description = "Show sewa status"
 
+# 対応待ちの pane に移る。続けて押すと次に移る
+[[keys.command]]
+key = "prefix+a"
+type = "shell"
+command = "HERDR_SOCKET_PATH=\"${HERDR_SOCKET_PATH:-$HOME/.config/herdr/herdr.sock}\" sewa next"
+description = "Go to the next pane waiting for me"
+
 # herdr-file-viewer: prefix+f で split 起動
 [[keys.command]]
 key = "prefix+f"
@@ -64,3 +71,7 @@ description = "Open worktree diff in split pane"
 
 [ui.toast]
 delivery = "herdr"
+
+# 完了の音は鳴らさず、対応が要るとき（request）の音だけを残す
+[ui.sound]
+done_path = "sounds/silence.mp3"
