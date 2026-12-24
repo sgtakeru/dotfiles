@@ -24,7 +24,7 @@
 
 6. **Claude Code の設定は `dot_claude/` で管理する**
    - `dot_claude/` には `CLAUDE.md`、`RTK.md`、自作のスキル（`skills/herdr-delegate`、`skills/obsidian-daily`、`skills/distributed-design`）、`statusline.sh` を置いています。
-   - `cos-status` のデータ（`~/cos/`）は、このリポジトリに入れません。
+   - `sewa` のデータ（`~/cos/`）は、このリポジトリに入れません。
    - `~/.claude/settings.json` は Claude Code 自身が書き換えるので、このリポジトリでは管理しません。
 
 ## 検証
@@ -33,5 +33,5 @@
 
 ```sh
 bash -n scripts/bootstrap.sh
-/usr/bin/python3 dot_claude/skills/herdr-delegate/tests/test_cos_status.py
+/usr/bin/python3 dot_claude/skills/herdr-delegate/tests/test_sewa.py
 ```

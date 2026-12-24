@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""依頼の状況を ~/cos/status.db で管理する。使い方は cos-status --help。"""
+"""依頼の状況を ~/cos/status.db で管理する。使い方は sewa --help。"""
 import argparse
 import datetime
 import json
@@ -8,6 +8,7 @@ import re
 import select
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -18,6 +19,8 @@ import tty
 import unicodedata
 import urllib.parse
 
+# 前の名前の cos-status で呼ばれたら、案内にもその名前を出す。
+PROG = "cos-status" if os.path.basename(sys.argv[0]) == "cos-status" else "sewa"
 HOME = os.environ.get("COS_HOME") or os.path.expanduser("~/cos")
 STATES = ("working", "waiting", "review", "hold", "closed")
 FIELDS = ("repo", "path", "branch", "worktree", "tab", "pane", "session",
@@ -95,7 +98,7 @@ def parse(pairs):
 def fetch(db, task):
     row = db.execute("SELECT * FROM tasks WHERE task = ?", (task,)).fetchone()
     if row is None:
-        raise UsageError("依頼がない: " + task + "（cos-status list --all で確かめる）")
+        raise UsageError("依頼がない: " + task + "（" + PROG + " list --all で確かめる）")
     return dict(row)
 
 
@@ -155,7 +158,7 @@ def update(db, find, build):
         old = find()
         task = old["task"]
         if old["state"] == "closed":
-            raise UsageError("終わった依頼は変えられない。続けるなら cos-status resume " + task)
+            raise UsageError("終わった依頼は変えられない。続けるなら " + PROG + " resume " + task)
         fields = build(old)
         if fields.get("state") == "working":
             if fields.get("needs"):
@@ -188,8 +191,8 @@ def own_task(db, task):
     if active:
         return active[0]
     if rows:
-        raise UsageError("pane %s の依頼は終わっている: %s（続けるなら cos-status resume <名前>）"
-                         % (pane, ", ".join(r["task"] for r in rows)))
+        raise UsageError("pane %s の依頼は終わっている: %s（続けるなら %s resume <名前>）"
+                         % (pane, ", ".join(r["task"] for r in rows), PROG))
     raise UsageError("pane %s の依頼がない。--task <名前> を付ける" % pane)
 
 
@@ -222,7 +225,7 @@ def cmd_done(db, a):
 
     def build(old):
         if not a.you and not old["prs"]:
-            raise UsageError('PR が登録されていない。cos-status pr <番号> で登録するか、--you "<利用者がやること>" を付ける')
+            raise UsageError('PR が登録されていない。' + PROG + ' pr <番号> で登録するか、--you "<利用者がやること>" を付ける')
         return {"state": "review", "needs": needs_of("you", a.you or "PR のレビュー"), "result": a.result.strip()}
     update(db, lambda: own_task(db, a.task), build)
 
@@ -542,7 +545,7 @@ def finish(row, why, code):
 
 SECTIONS = (("you", "あなたの対応が必要"), ("working", "作業中"), ("waiting", "待ち"), ("review", "レビュー"), ("hold", "保留"))
 LABELS = dict(SECTIONS)
-STYLES = {"title": "1", "you": "1;33", "name": "1", "dim": "2", "alert": "31", "": ""}
+STYLES = {"title": "1", "frame": "1;36", "you": "1;33", "name": "1", "dim": "2", "alert": "31", "": ""}
 PLAIN = {"title": "依頼の一覧", "sections": LABELS, "head": "■ %s（%d）", "you": "→ あなた: ", "next": "→ ", "flag": "! "}
 DOPA = {"title": "🎮 依頼バトル 🎮", "head": "%s ×%d", "you": "👉 キミの番: ", "next": "💨 ", "flag": "🚨 ",
         "sections": {"you": "🔥 キミの出番！！ 🔥", "working": "⚡ 爆速で作業中 ⚡", "waiting": "⏳ チャージ中",
@@ -553,8 +556,12 @@ FIRE = (196, 202, 208, 214, 220, 226, 220, 214, 208, 202)
 EMBER = (52, 94, 58, 22, 23, 24, 17, 54, 53, 89)
 
 
+def printable(text):
+    return "".join(c for c in text if unicodedata.category(c)[0] != "C")
+
+
 def plain(text):
-    return "".join(c for c in " ".join(str(text).split()) if unicodedata.category(c)[0] != "C")
+    return printable(" ".join(str(text).split()))
 
 
 def char_width(c):
@@ -620,7 +627,41 @@ def pr_lines(row, item, live):
     return out
 
 
-def render(rows, live, agents, status, width, look=PLAIN, extra=(), usage=()):
+PR_STATES = {"OPEN": "open", "MERGED": "マージ済み", "CLOSED": "マージせずに閉じた"}
+CI_STATES = {"SUCCESS": "CI 成功", "FAILURE": "CI 失敗", "ERROR": "CI 失敗", "PENDING": "CI 実行中", "EXPECTED": "CI 実行中", "NONE": "CI なし"}
+REVIEWS = {"APPROVED": "承認済み", "CHANGES_REQUESTED": "変更の依頼", "REVIEW_REQUIRED": "レビュー待ち"}
+
+
+def details(row, live, events):
+    """一覧に出ていない情報を、1行ずつ返す。"""
+    out = []
+    for label, key in (("結果", "result"), ("メモ", "note"), ("ブランチ", "branch"), ("worktree", "worktree"),
+                       ("タブ", "tab"), ("セッション", "session")):
+        found = [plain(x) for x in (row[key] or "").splitlines() if plain(x)]
+        if key == "worktree":
+            found = [re.sub("^%s(?=/|$)" % re.escape(os.path.expanduser("~")), "~", x) for x in found]
+        out += [label + ": " + x if i == 0 else "  " + x for i, x in enumerate(found)]
+    for n in (int(n) for n in (row["prs"] or "").split(",") if n):
+        p = live.get(row["repo"], {}).get(n)
+        if p:
+            parts = [PR_STATES.get(p["state"], p["state"]), "%s → %s" % (p["branch"], p["base"]), CI_STATES.get(p["ci"], p["ci"])]
+            parts += [REVIEWS.get(p["review"], p["review"])] if p["review"] else []
+            parts += ["コンフリクト"] if p["mergeable"] == "CONFLICTING" else []
+            parts += ["未解決のコメント %d" % p["threads"]] if p["threads"] else []
+            out.append("#%d: %s" % (n, " · ".join(map(plain, parts))))
+        else:
+            out.append("#%d: GitHub 未取得" % n)
+        out.append("  https://github.com/%s/pull/%d" % (row["repo"], n))
+    short = lambda x: x if len(x) <= 60 else x[:59] + "…"
+    out += ["最近の変化:"] if events else []
+    out += ["  %s [%s] %s: %s → %s" % (e["at"][5:16].replace("-", "/").replace("T", " "), e["who"], e["field"], short(plain(e["old"] or "-")),
+                                       short(plain(e["new"] or "-"))) for e in events]
+    return out or ["ほかの情報はない"]
+
+
+def render(rows, live, agents, status, width, look=PLAIN, extra=(), usage=(), opened=None, events=None):
+    """(行, 依頼ごとの位置) を返す。opened を渡すと、選択の枠を重ねられるように依頼の前後と左右を空ける。"""
+    blocks, framed, inner = [], opened is not None, width if opened is None else width - 2
     out = [[("title", x)] for x in wrap(look["title"] + "  " + clock(time.time()), width)]
     for style, text in extra:
         out += [[(style, x)] for x in wrap(plain(text), width, "  ")]
@@ -630,32 +671,53 @@ def render(rows, live, agents, status, width, look=PLAIN, extra=(), usage=()):
     items = summarize(rows, live, agents)
     by_name = {r["task"]: r for r in rows}
     if not items:
-        out += [[], [("dim", "進行中の依頼はない")]]
+        out += [[]] + [[("dim", x)] for x in wrap("進行中の依頼はない", width)]
     for key, _ in SECTIONS:
         group = [i for i in items if ("you" if "YOU" in i else i["state"]) == key]
         if not group:
             continue
         style = "you" if key == "you" else "title"
-        out += [[]] + [[(style, x)] for x in wrap(look["head"] % (look["sections"][key], len(group)), width)]
+        reveal = len(out) if blocks else 0
+        out += [[]] if not blocks or not framed else []
+        out += [[(style, x)] for x in wrap(look["head"] % (look["sections"][key], len(group)), width)]
         for item in group:
+            out += [[]] if framed else []
+            start = len(out)
             row, name = by_name[item["task"]], item["task"]
             updated = datetime.datetime.strptime(row["updated_at"], "%Y-%m-%dT%H:%M:%S%z").timestamp()
             meta = " · ".join((item.get("repo", "repo なし"), LABELS[row["state"]], "pane " + (row["pane"] or "なし"),
                                "更新 %s（%s）" % (clock(updated), ago(updated))))
-            if text_width("  " + name + "  " + meta) <= width:
+            if text_width("  " + name + "  " + meta) <= inner:
                 out.append([("name", "  " + name), ("dim", "  " + meta)])
             else:
-                out += [[("name", x)] for x in wrap("  " + name, width, "  ")]
-                out += [[("dim", x)] for x in wrap("    " + meta, width, "    ")]
+                out += [[("name", x)] for x in wrap("  " + name, inner, "  ")]
+                out += [[("dim", x)] for x in wrap("    " + meta, inner, "    ")]
             if "YOU" in item:
-                out += [[("you", x)] for x in wrap("    " + look["you"] + plain(item["YOU"]), width, "      ")]
+                out += [[("you", x)] for x in wrap("    " + look["you"] + plain(item["YOU"]), inner, "      ")]
             else:
                 text = item.get("needs") or ("ワーカーが作業中" if key == "working" else "未記入")
-                out += [[("", x)] for x in wrap("    " + look["next"] + plain(text), width, "      ")]
+                out += [[("", x)] for x in wrap("    " + look["next"] + plain(text), inner, "      ")]
             for text in pr_lines(row, item, live):
-                out += [[("dim", x)] for x in wrap("    " + text, width, "      ")]
+                out += [[("dim", x)] for x in wrap("    " + text, inner, "      ")]
             for flag in item.get("flags", []):
-                out += [[("alert", x)] for x in wrap("    " + look["flag"] + plain(flag), width, "      ")]
+                out += [[("alert", x)] for x in wrap("    " + look["flag"] + plain(flag), inner, "      ")]
+            if item["task"] in (opened or ()):
+                for text in details(row, live, (events or {}).get(item["task"], [])):
+                    out += [[("", x)] for x in wrap("    " + text, inner, "      ")]
+            blocks.append({"task": item["task"], "section": key, "start": start, "end": len(out), "reveal": reveal})
+            reveal = len(out)
+        out += [[]] if framed else []
+    return [[(style, printable(text)) for style, text in line] for line in out], blocks
+
+
+def enclose(body, block, width):
+    """選んだ依頼を枠で囲む。枠は空けてある所に重ねるので、行の位置は動かない。"""
+    out, line = list(body), "─" * (width - 2)
+    out[block["start"] - 1], out[block["end"]] = [("frame", "┌" + line + "┐")], [("frame", "└" + line + "┘")]
+    for i in range(block["start"], block["end"]):
+        (style, first), *rest = body[i]
+        gap = width - 1 - sum(text_width(x) for _, x in body[i])
+        out[i] = [("frame", "│"), (style, first[1:])] + rest + [("frame", " " * gap + "│")]
     return out
 
 
@@ -678,7 +740,7 @@ def paint_dopa(line, row, at):
             value, rest = re.match(r"( *\d+%)(.*)", text).groups()
             out.append("\x1b[%sm%s\x1b[0;1;38;5;208m%s" % ("1;97;41" if int(at * 2) % 2 else "1;91", value, rest))
             col += text_width(text)
-        elif style in ("title", "name"):
+        elif style in ("title", "name", "frame"):
             for c in text:
                 out.append("\x1b[1;38;5;%dm%s" % (RAINBOW[(col // 2 + row - int(at * 8)) % len(RAINBOW)], c))
                 col += char_width(c)
@@ -823,7 +885,7 @@ def codex_usage():
         p.stdin.flush()
 
     try:
-        send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "cos-status", "version": "1"}}})
+        send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "sewa", "version": "1"}}})
         for line in p.stdout:
             reply = json.loads(line)
             if "error" in reply:
@@ -904,7 +966,10 @@ class Board:
             try:
                 db.row_factory = sqlite3.Row
                 self.recall(db)
-                return open_tasks(db), None
+                rows, wanted = open_tasks(db)
+                events = {r["task"]: [dict(e) for e in db.execute(
+                    "SELECT * FROM events WHERE task = ? ORDER BY id DESC LIMIT 8", (r["task"],))] for r in rows}
+                return (rows, wanted, events), None
             finally:
                 db.close()
         except sqlite3.Error as e:
@@ -933,26 +998,26 @@ class Board:
     def wanted(self):
         return self.db.value[1] if self.db.value else {}
 
-    def frame(self, width):
+    def frame(self, width, opened=None):
         repos = {repo: self.repos[repo] for repo in self.wanted() if repo in self.repos}
         status = [self.db.status("依頼"), self.herdr.status("herdr")]
         status = [s for s in status if s[0] or "取得中" in s[1]]
         status += [feed.status("GitHub " + repo.split("/")[-1]) for repo, feed in repos.items()]
         live = {repo: feed.value or {} for repo, feed in repos.items()}
-        rows = self.db.value[0] if self.db.value else []
+        rows, _, events = self.db.value or ([], {}, {})
         usage = usage_lines([(name, feed) for name, feed, _ in self.usage], width,
                             (30, 25, 20, 15, 10, 5) if self.dopa else (10, 5))
         if not self.dopa:
-            return render(rows, live, self.herdr.value, status, width, usage=usage)
+            return render(rows, live, self.herdr.value, status, width, usage=usage, opened=opened, events=events)
         extra = self.party.watch(rows, live) if self.db.value else []
-        return render(rows, live, self.herdr.value, status, width, DOPA, extra, usage)
+        return render(rows, live, self.herdr.value, status, width, DOPA, extra, usage, opened, events)
 
 
 def cmd_ui(_, a):
     board = Board(a.interval, a.github, a.usage, a.dopa)
     if a.once or not (sys.stdin.isatty() and sys.stdout.isatty()):
         board.poll(block=True)
-        for i, line in enumerate(board.frame(shutil.get_terminal_size().columns - 1)):
+        for i, line in enumerate(board.frame(shutil.get_terminal_size().columns - 1)[0]):
             print(paint_dopa(line, i, 0) if a.dopa and sys.stdout.isatty() else paint(line, sys.stdout.isatty()))
         return 0 if board.db.value else 1
     fd = sys.stdin.fileno()
@@ -962,7 +1027,7 @@ def cmd_ui(_, a):
     try:
         tty.setcbreak(fd)
         sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?7l")
-        screen(board, fd)
+        Screen(board, fd, a.popup).run()
     except KeyboardInterrupt:
         pass
     finally:
@@ -971,36 +1036,141 @@ def cmd_ui(_, a):
         sys.stdout.flush()
 
 
-def screen(board, fd):
-    top, drawn, force, body, built = 0, None, False, [], None
-    while True:
-        board.poll(force)
-        force = False
-        size = os.get_terminal_size(sys.stdout.fileno())
-        width, height = max(size.columns - 1, 8), max(size.lines - 1, 1)
-        if built is None or built[0] != size or time.monotonic() - built[1] >= 0.5:
-            body, built = board.frame(width), (size, time.monotonic())
-        last = max(0, len(body) - height)
-        top = min(top, last)
-        shown = list(enumerate(body))[top:top + height]
-        page = [paint_dopa(x, i, time.monotonic()) if board.dopa else paint(x, True) for i, x in shown]
-        foot = ("↑↓ %d/%d · " % (top + 1, last + 1) if last else "") + "q 終了 · r 更新 · d " + ("ふつう" if board.dopa else "ドパガキ")
-        page += [""] * (height - len(page)) + [paint([("dim", x)], True) for x in wrap(foot, width)[:1]]
-        if (page, size) != drawn:
-            drawn = (page, size)
-            sys.stdout.write("\x1b[H" + "\r\n".join(x + "\x1b[K" for x in page) + "\x1b[J")
-            sys.stdout.flush()
-        if not select.select([fd], [], [], 0.125 if board.dopa else 0.5)[0]:
-            continue
-        keys = os.read(fd, 64).decode("utf-8", "ignore")
-        if not keys or "q" in keys:
-            return
-        force = "r" in keys
-        if keys.count("d") % 2:
-            board.dopa, board.party, built = not board.dopa, Party(), None
-        page_keys = keys.count(" ") + keys.count("\x1b[6~") - keys.count("\x1b[5~")
-        line_keys = sum(keys.count(k) for k in ("j", "\x1b[B", "\x1bOB")) - sum(keys.count(k) for k in ("k", "\x1b[A", "\x1bOA"))
-        top = max(0, min(last, top + line_keys + page_keys * max(height - 1, 1)))
+def focus_pane(pane):
+    """pane に移る。workspace やタブが違ってもよい。移れなければ理由を返す。"""
+    path = os.environ.get("HERDR_SOCKET_PATH")
+    if not pane:
+        return "pane が記録されていない"
+    if not path:
+        return "herdr の中で開いていないので移れない"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(5)
+            s.connect(path)
+            s.sendall((json.dumps({"id": "sewa", "method": "pane.focus", "params": {"pane_id": pane}}) + "\n").encode())
+            with s.makefile(encoding="utf-8") as f:
+                error = json.loads(f.readline()).get("error")
+    except (OSError, ValueError, AttributeError) as e:
+        return "herdr に頼めない: %s" % e
+    if not error:
+        return None
+    return "pane %s は閉じられている" % pane if error.get("code") == "pane_not_found" else "移れない: %s" % error.get("message")
+
+
+KEYS = {"j": "down", "\x1b[B": "down", "\x1bOB": "down", "k": "up", "\x1b[A": "up", "\x1bOA": "up", "\t": "next", "\x1b[Z": "previous",
+        " ": "detail", "\r": "go", "\n": "go", "\x1b[6~": "page_down", "\x1b[5~": "page_up", "q": "quit", "\x1b": "quit",
+        "r": "reload", "d": "look"}
+
+
+def read_keys(fd, rest=b""):
+    """(届いたキー, 途中で切れた残り) を返す。残りは次の rest に渡す。入力が終わったら quit にする。"""
+    data = os.read(fd, 1024)
+    if not data:
+        return ["quit"], b""
+    data = rest + data
+    # 矢印などの始まりの ESC を、Esc キーと取り違えない。
+    if data.endswith(b"\x1b") and select.select([fd], [], [], 0.05)[0]:
+        data += os.read(fd, 1024)
+    cut = re.search(rb"\x1b[\[O][0-9;]*$", data)
+    data, rest = (data[:cut.start()], cut.group()) if cut else (data, b"")
+    found = re.findall(r"\x1b[\[O][0-9;]*[A-Za-z~]|.", data.decode("utf-8", "ignore"), re.S)
+    return [KEYS[k] for k in found if k in KEYS], rest
+
+
+class Screen:
+    def __init__(self, board, fd, popup):
+        self.board, self.fd, self.popup = board, fd, popup
+        self.body, self.blocks, self.built = [], [], None
+        self.task, self.index, self.opened = None, 0, set()
+        self.top, self.height, self.paged, self.message = 0, 1, False, ""
+
+    def run(self):
+        drawn, force, rest = None, False, b""
+        while True:
+            self.board.poll(force)
+            force = False
+            size = os.get_terminal_size(sys.stdout.fileno())
+            page = self.page(size, max(size.columns - 1, 8))
+            if (page, size) != drawn:
+                drawn = (page, size)
+                sys.stdout.write("\x1b[H" + "\r\n".join(x + "\x1b[K" for x in page) + "\x1b[J")
+                sys.stdout.flush()
+            if not select.select([self.fd], [], [], 0.125 if self.board.dopa else 0.5)[0]:
+                continue
+            keys, rest = read_keys(self.fd, rest)
+            for key in keys:
+                self.message = ""
+                if key == "quit" or key == "go" and self.go():
+                    return
+                force = force or key == "reload"
+                self.press(key)
+
+    def page(self, size, width):
+        if self.built is None or self.built[0] != size or time.monotonic() - self.built[1] >= 0.5:
+            self.body, self.blocks = self.board.frame(width, self.opened)
+            self.built = size, time.monotonic()
+            self.settle()
+        foot = [[("alert", x)] for x in wrap(plain(self.message), width)] or [[("dim", x)] for x in wrap(self.guide(), width)[:1]]
+        foot = foot[:max(1, size.lines - 1)]
+        self.height = max(size.lines - len(foot), 1)
+        body = self.body
+        if self.blocks:
+            block = self.blocks[self.index]
+            body = enclose(body, block, width)
+            if not self.paged:
+                self.reveal(block)
+        self.top = max(0, min(self.top, len(body) - self.height))
+        shown = list(enumerate(body))[self.top:self.top + self.height]
+        page = [paint_dopa(x, i, time.monotonic()) if self.board.dopa else paint(x, True) for i, x in shown]
+        return page + [""] * (self.height - len(page)) + [paint(x, True) for x in foot]
+
+    def guide(self):
+        place = "%d/%d · " % (self.index + 1, len(self.blocks)) if self.blocks else ""
+        return place + "↑↓ 選択 · Space 詳細 · Enter 移動 · Tab 分類 · q 終了 · r 更新 · d " + ("ふつう" if self.board.dopa else "ドパガキ")
+
+    def settle(self):
+        """並びが変わっても同じ依頼を選んだままにし、なくなったら同じ位置の依頼に替える。"""
+        found = [i for i, b in enumerate(self.blocks) if b["task"] == self.task]
+        self.select(found[0] if found else self.index)
+
+    def select(self, index):
+        self.index = max(0, min(index, len(self.blocks) - 1))
+        if self.blocks:
+            self.task = self.blocks[self.index]["task"]
+
+    def reveal(self, block):
+        first, last = block["reveal"], block["end"] + 1
+        if last - first > self.height:
+            first = block["start"] - 1
+        self.top = min(first, max(self.top, last - self.height))
+
+    def press(self, key):
+        if key in ("page_up", "page_down"):
+            step = max(self.height - 1, 1)
+            self.top, self.paged = max(0, self.top + (step if key == "page_down" else -step)), True
+        elif key == "look":
+            self.board.dopa, self.board.party, self.built = not self.board.dopa, Party(), None
+        elif self.blocks and key in ("up", "down", "next", "previous", "detail"):
+            self.paged = False
+            if key in ("up", "down"):
+                self.select(self.index + (1 if key == "down" else -1))
+            elif key == "detail":
+                self.opened ^= {self.task}
+                self.built = None
+            else:
+                sections = [b["section"] for b in self.blocks]
+                order = list(dict.fromkeys(sections))
+                step = 1 if key == "next" else -1
+                self.select(sections.index(order[(order.index(sections[self.index]) + step) % len(order)]))
+
+    def go(self):
+        """選んだ依頼の pane に移る。画面を閉じるときだけ True を返す。"""
+        if not self.blocks:
+            return False
+        row = next((r for r in self.board.db.value[0] if r["task"] == self.task), None)
+        error = focus_pane(row["pane"]) if row else "一覧からなくなった"
+        self.message = "%s: %s" % (self.task, error) if error else ""
+        return self.popup and not error
 
 
 def own(parser):
@@ -1009,7 +1179,7 @@ def own(parser):
 
 
 def main():
-    p = argparse.ArgumentParser(prog="cos-status", description="依頼の状況を読み書きする。項目: " + ", ".join(FIELDS)
+    p = argparse.ArgumentParser(prog=PROG, description="依頼の状況を読み書きする。項目: " + ", ".join(FIELDS)
                                 + "。state: " + ", ".join(STATES))
     s = p.add_subparsers(dest="cmd", required=True)
     for name, fn, text in (("new", cmd_new, "依頼を作る"), ("set", cmd_set, "項目を変える"),
@@ -1030,12 +1200,13 @@ def main():
     q.add_argument("result", metavar="結果")
     q.add_argument("--you", metavar="やること", help="利用者がやること。省くと「PR のレビュー」")
     q.set_defaults(fn=cmd_done)
-    q = s.add_parser("ui", help="一覧の画面を開いたままにする（読み取りだけ）")
+    q = s.add_parser("status", aliases=["ui"], help="一覧の画面を開く。サブコマンドを省いたときも同じ")
     q.add_argument("--interval", type=float, default=5, help="依頼と agent を読み直す秒数")
     q.add_argument("--github", type=float, default=60, help="GitHub に問い合わせる秒数")
     q.add_argument("--usage", type=float, default=120, help="Codex に使用量を問い合わせる秒数")
     q.add_argument("--once", action="store_true", help="1回だけ出して終わる")
     q.add_argument("--dopa", action="store_true", help="派手な見た目で始める（画面では d で切り替え）")
+    q.add_argument("--popup", action="store_true", help="Enter で pane に移ったら画面を閉じる（herdr のポップアップ用）")
     q.set_defaults(fn=cmd_ui)
     q = s.add_parser("get", help="1件を全部出す")
     q.add_argument("task")
@@ -1057,11 +1228,14 @@ def main():
     q.add_argument("--timeout", type=float, default=7200)
     q.add_argument("--interval", type=float, default=5)
     q.set_defaults(fn=cmd_wait)
-    a = p.parse_args()
+    args = sys.argv[1:]
+    if not args or args[0].startswith("-") and args[0] not in ("-h", "--help"):
+        args = ["status"] + args
+    a = p.parse_args(args)
     try:
         return a.fn(None if a.fn is cmd_ui else connect(), a) or 0
     except UsageError as e:
-        print("cos-status: %s" % e, file=sys.stderr)
+        print("%s: %s" % (PROG, e), file=sys.stderr)
         return 1
 
 

@@ -35,6 +35,15 @@ command = "tig"
 width = "98%"
 height = "90%"
 
+# 依頼の一覧（sewa）。goto の一覧と同じ大きさで開く。
+[[keys.command]]
+key = "prefix+shift+s"
+type = "popup"
+command = "sewa --popup"
+width = 116
+height = 42
+description = "Show sewa status"
+
 # herdr-file-viewer: prefix+f で split 起動
 [[keys.command]]
 key = "prefix+f"

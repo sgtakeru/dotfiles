@@ -1,6 +1,6 @@
 #!/bin/sh
 # Claude Code の statusline。stdin の JSON から作業ディレクトリ、モデル、effort、コンテキスト使用率を表示する。
-# 使用量（rate_limits）は、cos-status ui が読めるようにセッションごとに控える。
+# 使用量（rate_limits）は、sewa の画面が読めるようにセッションごとに控える。
 input=$(cat)
 printf '%s' "$input" | jq -r '
   (.workspace.current_dir // .cwd // "") as $dir

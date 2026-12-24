@@ -5,12 +5,14 @@ import pty
 import random
 import re
 import select
+import socket
 import sqlite3
 import stat
 import struct
 import subprocess
 import tempfile
 import termios
+import threading
 import time
 import unicodedata
 import unittest
@@ -25,7 +27,7 @@ def installed(folder, name):
     return source if os.path.exists(source) else os.path.join(folder, name)
 
 
-CMD = installed(os.path.join(HERE, "..", "bin"), "cos-status")
+CMD = installed(os.path.join(HERE, "..", "bin"), "sewa")
 
 
 def pr(n, **kw):
@@ -49,6 +51,7 @@ class Case(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.dir = self.tmp.name
         self.env = dict(os.environ, COS_HOME=self.dir + "/cos", PATH=self.dir + ":" + os.environ["PATH"], HERDR_PANE_ID="cos-pane")
+        self.env.pop("HERDR_SOCKET_PATH", None)  # 本物の herdr のフォーカスを動かさない。
         self.fake("gh", self.ONE_ACCOUNT + 'cat "%s/gh.json"' % self.dir)
         self.fake("herdr", 'case "$1" in agent) cat "%s/agents.json";; *) echo "$@" >> "%s/notify";; esac' % (self.dir, self.dir))
         self.codex(5, 37)
@@ -555,6 +558,12 @@ class Ui(Case):
             self.assertEqual(f.read(), before)
         self.assertEqual(len(self.run_("changes")["changes"]), 1)
 
+    def test_no_tasks_fits_narrow_width(self):
+        self.run_("set", "job", "state=closed")
+        text = self.once(12)
+        self.assertIn("進行中の依", text)
+        self.assertLessEqual(max(map(width, text.splitlines())), 12)
+
     def test_missing_db_is_reported_and_not_created(self):
         self.env["COS_HOME"] = self.dir + "/none"
         self.assertIn("取得に失敗", self.once(code=1))
@@ -593,13 +602,206 @@ class Ui(Case):
         p, fd = self.open()
         self.until(fd, lambda t: "CI 成功" in t)
         self.size(fd, 20, 6)
-        page = self.until(fd, lambda t: "↑↓ 1/" in t)
+        page = self.until(fd, lambda t: len(t.split("\r\n")) == 6 and "┌" in t)
         self.assertLessEqual(max(map(width, page.split("\r\n"))), 20)
-        self.assertEqual(len(page.split("\r\n")), 6)
-        os.write(fd, b"j")
-        self.until(fd, lambda t: "↑↓ 2/" in t)
+        os.write(fd, b"\x1b[6~")
+        self.until(fd, lambda t: "┌" not in t and "│" in t)
         os.write(fd, b"q")
         self.assertEqual(p.wait(5), 0)
+
+
+class FakeHerdr:
+    """pane.focus の頼みを控え、known にない pane は、ない と答える。"""
+
+    def __init__(self, path, known):
+        self.asked, self.known = [], known
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(path)
+        self.server.listen()
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                c, _ = self.server.accept()
+            except OSError:
+                return
+            with c, c.makefile() as f:
+                m = json.loads(f.readline())
+                self.asked.append((m["method"], m["params"]["pane_id"]))
+                ok = m["params"]["pane_id"] in self.known
+                c.sendall((json.dumps({"id": m["id"], "result": {}} if ok else
+                                      {"id": m["id"], "error": {"code": "pane_not_found", "message": "x"}}) + "\n").encode())
+
+
+class Picking(Ui):
+    """選択、詳細、カテゴリーの移動、pane への移動。"""
+
+    def setUp(self):
+        super().setUp()
+        self.prs(pr(1), pr(2, ci="FAILURE"))
+        for name, args in (("ask1", ["state=review", "needs=you: 見て"]), ("rev1", ["state=review"]), ("rev2", ["state=review"]),
+                           ("held", ["state=hold"])):
+            self.run_("new", name, "repo=o/r", "pane=" + name, *args)
+        # 同じ秒に作ると並びが決まらないので、更新の時刻をずらす。
+        db = sqlite3.connect(self.dir + "/cos/status.db")
+        db.execute("UPDATE tasks SET updated_at = '2026-01-01T00:00:00+0900' WHERE task = 'rev1'")
+        db.commit()
+        db.close()
+        # 画面の順: ask1（あなた）, job（作業中）, rev2, rev1（レビュー）, held（保留）
+        self.herdr = FakeHerdr(self.dir + "/sock", {"p1"})
+        self.addCleanup(self.herdr.server.close)
+        self.env["HERDR_SOCKET_PATH"] = self.dir + "/sock"
+
+    def picked(self, page):
+        """枠の中の依頼の名前。枠がちょうど1つのときだけ返す。"""
+        rows = page.split("\r\n")
+        tops = [i for i, x in enumerate(rows) if x.startswith("┌")]
+        return rows[tops[0] + 1].strip("│ ").split()[0] if len(tops) == 1 and rows[tops[0] + 1].startswith("│") else None
+
+    def press(self, fd, keys, want):
+        os.write(fd, keys.encode())
+        return self.until(fd, lambda t: self.picked(t) == want)
+
+    def start(self, *args, **kw):
+        p, fd = self.open(*args, **kw)
+        self.until(fd, lambda t: self.picked(t) == "ask1" and "CI 失敗" in t)
+        return p, fd
+
+    def test_moves_one_by_one_and_stops_at_ends(self):
+        _, fd = self.start()
+        for keys, want in (("j", "job"), ("\x1b[B", "rev2"), ("\x1bOB", "rev1"), ("k", "rev2"), ("\x1b[A", "job"),
+                           ("kkkk", "ask1"), ("jjjjjjjj", "held")):
+            self.press(fd, keys, want)
+
+    def test_tab_goes_to_head_of_each_category(self):
+        _, fd = self.start()
+        for keys, want in (("\t", "job"), ("\t", "rev2"), ("j", "rev1"), ("\t", "held"), ("\t", "ask1"), ("\x1b[Z", "held"), ("\x1b[Z", "rev2")):
+            self.press(fd, keys, want)
+
+    def test_frame_does_not_move_lines(self):
+        _, fd = self.start()
+        at = lambda t: [i for i, x in enumerate(t.split("\r\n")) if "held" in x]
+        before = at(self.until(fd, lambda t: self.picked(t) == "ask1"))
+        self.assertEqual(at(self.press(fd, "jj", "rev2")), before)
+
+    def test_scrolls_to_selection(self):
+        for columns, rows in ((100, 12), (24, 10)):
+            _, fd = self.open(columns=columns, rows=rows)
+            self.until(fd, lambda t: self.picked(t) == "ask1")
+            for want in ("job", "rev2", "rev1", "held"):
+                page = self.press(fd, "j", want)
+                self.assertLessEqual(max(map(width, page.split("\r\n"))), columns)
+            self.press(fd, "kkkk", "ask1")
+
+    def test_keeps_selection_when_order_changes(self):
+        _, fd = self.start("--interval", "0.2")
+        self.press(fd, "jj", "rev2")
+        self.run_("set", "rev2", "state=waiting", "needs=you: 急ぎ")
+        self.until(fd, lambda t: "急ぎ" in t and self.picked(t) == "rev2")
+        self.run_("set", "rev2", "state=closed")
+        self.until(fd, lambda t: "rev2" not in t and self.picked(t))
+
+    def test_space_toggles_details(self):
+        self.run_("set", "job", "note=覚え書き", "branch=feat/x", "worktree=/w/t", "result=一行目\n二行目")
+        _, fd = self.start()
+        page = self.press(fd, "j", "job")
+        self.assertNotIn("覚え書き", page)
+        os.write(fd, b" ")
+        page = self.until(fd, lambda t: "覚え書き" in t)
+        for word in ("feat/x", "/w/t", "一行目", "二行目", "#1: open · b1 → main · CI 成功", "#2: open · b2 → main · CI 失敗", "[cos] note: - → 覚え書き"):
+            self.assertIn(word, page)
+        os.write(fd, b" ")
+        self.until(fd, lambda t: "覚え書き" not in t and self.picked(t) == "job")
+
+    def test_details_fit_narrow_width(self):
+        self.run_("set", "ask1", "note=" + "長い説明 mixed text " * 9)
+        _, fd = self.open(columns=24, rows=50)
+        self.until(fd, lambda t: self.picked(t) == "ask1")
+        os.write(fd, b" ")
+        page = self.until(fd, lambda t: "メモ" in t)
+        self.assertLessEqual(max(map(width, page.split("\r\n"))), 24)
+
+    def test_enter_goes_to_pane(self):
+        p, fd = self.start()
+        self.press(fd, "j", "job")
+        os.write(fd, b"\r")
+        end = time.time() + 5
+        while not self.herdr.asked and time.time() < end:
+            time.sleep(0.05)
+        self.assertEqual(self.herdr.asked, [("pane.focus", "p1")])
+        self.press(fd, "j", "rev2")
+        self.assertIsNone(p.poll())
+
+    def test_popup_closes_only_after_moving(self):
+        p, fd = self.start("--popup")
+        os.write(fd, b"\r")
+        self.until(fd, lambda t: "pane ask1 は閉じられている" in t)
+        self.assertIsNone(p.poll())
+        self.press(fd, "j", "job")
+        os.write(fd, b"\r")
+        self.assertEqual(p.wait(5), 0)
+        self.assertEqual(self.herdr.asked[-1], ("pane.focus", "p1"))
+
+    def test_enter_without_pane_or_herdr_gives_reason(self):
+        self.run_("set", "ask1", "pane=")
+        del self.env["HERDR_SOCKET_PATH"]
+        _, fd = self.start()
+        os.write(fd, b"\r")
+        self.until(fd, lambda t: "pane が記録されていない" in t)
+        self.press(fd, "j", "job")
+        os.write(fd, b"\r")
+        self.until(fd, lambda t: "herdr の中で開いていない" in t)
+        self.assertEqual(self.herdr.asked, [])
+
+    def test_esc_quits_but_split_arrow_does_not(self):
+        p, fd = self.start()
+        os.write(fd, b"\x1b")
+        time.sleep(0.01)
+        self.press(fd, "[B", "job")
+        os.write(fd, b"\x1b[")
+        time.sleep(0.2)
+        self.press(fd, "B", "rev2")
+        os.write(fd, b"\x1b")
+        self.assertEqual(p.wait(5), 0)
+
+    def test_esc_followed_by_other_key_quits(self):
+        p, fd = self.start()
+        os.write(fd, b"\x1bq")
+        self.assertEqual(p.wait(5), 0)
+
+    def test_details_drop_control_characters(self):
+        self.run_("new", "odd", "repo=o\x1b[2J/r", "pane=p\x1b[3J", "prs=1", "state=waiting", "needs=you: 見て", "note=n\x1b[4J")
+        _, fd = self.open()
+        if self.picked(self.until(fd, lambda t: self.picked(t))) != "odd":
+            self.press(fd, "j", "odd")
+        os.write(fd, b" ")
+        self.until(fd, lambda t: "最近の変化" in t)
+        for code in ("\x1b[2J", "\x1b[3J", "\x1b[4J"):
+            self.assertNotIn(code, self.out)
+
+
+# Ui のテストは Ui と Dopa で流す。
+for name in [n for n in dir(Ui) if n.startswith("test_")]:
+    setattr(Picking, name, None)
+
+
+class Names(Case):
+    def out(self, cmd, *args):
+        return subprocess.run([cmd] + list(args), env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True).stdout
+
+    def test_no_subcommand_is_status(self):
+        self.prs(pr(1), pr(2))
+        for args in ([], ["--once"], ["status"], ["status", "--once"], ["ui", "--once"]):
+            self.assertIn("CI 成功 2/2", self.out(CMD, *args), args)
+        self.assertIn("SCORE", self.out(CMD, "--dopa"))
+        self.assertIn("usage: sewa", self.out(CMD, "--help"))
+
+    def test_old_name_works(self):
+        old = self.dir + "/cos-status"
+        os.symlink(os.path.abspath(CMD), old)
+        self.assertEqual(json.loads(self.out(old, "get", "job"))["task"], "job")
+        self.assertTrue(self.out(old, "get", "none").startswith("cos-status: "))
 
 
 STATUSLINE = os.environ.get("STATUSLINE") or installed(os.path.join(HERE, "..", "..", ".."), "statusline.sh")
