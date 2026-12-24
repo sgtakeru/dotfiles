@@ -1,0 +1,1069 @@
+#!/usr/bin/python3
+"""依頼の状況を ~/cos/status.db で管理する。使い方は cos-status --help。"""
+import argparse
+import datetime
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import termios
+import threading
+import time
+import tty
+import unicodedata
+import urllib.parse
+
+HOME = os.environ.get("COS_HOME") or os.path.expanduser("~/cos")
+STATES = ("working", "waiting", "review", "hold", "closed")
+FIELDS = ("repo", "path", "branch", "worktree", "tab", "pane", "session",
+          "state", "needs", "prs", "result", "note")
+IDLE = ("idle", "done")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS tasks (
+  task TEXT PRIMARY KEY, repo TEXT, path TEXT, branch TEXT, worktree TEXT,
+  tab TEXT, pane TEXT, session TEXT, state TEXT NOT NULL, needs TEXT,
+  prs TEXT, result TEXT, note TEXT, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, task TEXT NOT NULL,
+  who TEXT NOT NULL, field TEXT NOT NULL, old TEXT, new TEXT);
+CREATE TABLE IF NOT EXISTS pr_seen (
+  repo TEXT, number INTEGER, snapshot TEXT NOT NULL, PRIMARY KEY (repo, number));
+CREATE TABLE IF NOT EXISTS gh_accounts (repo TEXT PRIMARY KEY, login TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS cursor (id INTEGER PRIMARY KEY CHECK (id = 1), event INTEGER NOT NULL);
+"""
+
+
+class UsageError(Exception):
+    pass
+
+
+def now():
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def connect():
+    os.makedirs(HOME, exist_ok=True)
+    db = sqlite3.connect(os.path.join(HOME, "status.db"), timeout=30, isolation_level=None)
+    db.row_factory = sqlite3.Row
+    db.executescript(SCHEMA)
+    return db
+
+
+class Tx:
+    def __init__(self, db):
+        self.db = db
+
+    def __enter__(self):
+        self.db.execute("BEGIN IMMEDIATE")
+
+    def __exit__(self, kind, *_):
+        self.db.execute("ROLLBACK" if kind else "COMMIT")
+
+
+def run(cmd, timeout=60):
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, str(e)
+    return (p.stdout, None) if p.returncode == 0 else (None, (p.stderr or p.stdout).strip()[:300])
+
+
+def parse(pairs):
+    out = {}
+    for pair in pairs:
+        key, sep, value = pair.partition("=")
+        if not sep or key not in FIELDS:
+            raise UsageError("項目=値 で書く。使える項目: " + ", ".join(FIELDS) + " / 受け取った値: " + pair)
+        out[key] = value.strip()
+    if "state" in out and out["state"] not in STATES:
+        raise UsageError("state は " + ", ".join(STATES) + " のどれか")
+    if "prs" in out:
+        nums = [x for x in re.split(r"[,\s]+", out["prs"].replace("#", "")) if x]
+        if not all(x.isdigit() for x in nums):
+            raise UsageError("prs は番号をカンマで区切る（例: prs=12,13）")
+        out["prs"] = ",".join(dict.fromkeys(nums))
+    return out
+
+
+def fetch(db, task):
+    row = db.execute("SELECT * FROM tasks WHERE task = ?", (task,)).fetchone()
+    if row is None:
+        raise UsageError("依頼がない: " + task + "（cos-status list --all で確かめる）")
+    return dict(row)
+
+
+def write(db, task, old, new, who):
+    changed = {k: v for k, v in new.items() if (old.get(k) or "") != v}
+    at = now()
+    for k, v in changed.items():
+        db.execute("INSERT INTO events (at, task, who, field, old, new) VALUES (?,?,?,?,?,?)",
+                   (at, task, who, k, old.get(k), v))
+        db.execute("UPDATE tasks SET %s = ? WHERE task = ?" % k, (v, task))
+    db.execute("UPDATE tasks SET updated_at = ? WHERE task = ?", (at, task))
+    return changed
+
+
+def writer(row):
+    pane = os.environ.get("HERDR_PANE_ID")
+    return "worker" if pane and pane == row.get("pane") else "cos"
+
+
+def cmd_new(db, a):
+    if not re.match(r"^[a-z][a-z0-9_-]{0,24}$", a.task):
+        raise UsageError("短い名前は [a-z][a-z0-9_-]{0,24} に合わせる")
+    fields = parse(a.pairs)
+    fields.setdefault("state", "working")
+    path = os.path.abspath(os.path.expanduser(fields.get("path") or "."))
+    fields["path"] = path
+    if not fields.get("repo"):
+        url, err = run(["git", "-C", path, "remote", "get-url", "origin"])
+        m = re.search(r"[:/]([^/:]+/[^/]+?)(\.git)?$", (url or "").strip())
+        if not m:
+            raise UsageError("repo=<owner>/<repo> を付ける（origin から読めない: %s）" % (err or url))
+        fields["repo"] = m.group(1)
+    check(fields)
+    with Tx(db):
+        if db.execute("SELECT 1 FROM tasks WHERE task = ?", (a.task,)).fetchone():
+            raise UsageError("同じ名前の依頼がある: " + a.task + "（続きなら resume、別の依頼なら別の名前）")
+        db.execute("INSERT INTO tasks (task, state, updated_at) VALUES (?,?,?)", (a.task, "", now()))
+        write(db, a.task, {}, fields, "cos")
+        row = fetch(db, a.task)
+    show(row)
+
+
+def check(row):
+    if row["state"] == "waiting" and not row.get("needs"):
+        raise UsageError('state=waiting には needs が要る（例: needs="you: push の承認"、needs="ci: #12"）')
+
+
+def cmd_set(db, a):
+    fields = parse(a.pairs)
+    if not fields:
+        raise UsageError("変える項目がない")
+    update(db, lambda: fetch(db, a.task), lambda old: fields)
+
+
+def update(db, find, build):
+    with Tx(db):
+        old = find()
+        task = old["task"]
+        if old["state"] == "closed":
+            raise UsageError("終わった依頼は変えられない。続けるなら cos-status resume " + task)
+        fields = build(old)
+        if fields.get("state") == "working":
+            if fields.get("needs"):
+                raise UsageError("working に needs は付けられない。待つなら state=waiting にする")
+            fields["needs"] = ""
+        elif fields.get("state", old["state"]) != old["state"]:
+            fields.setdefault("needs", "")
+        merged = dict(old, **fields)
+        check(merged)
+        if merged["state"] == "working" and merged.get("needs"):
+            raise UsageError("needs を書くときは state=waiting も付ける")
+        who = writer(old)
+        changed = write(db, task, old, fields, who)
+    needs = changed.get("needs", "")
+    if who == "worker" and merged["state"] == "waiting" and needs.startswith("you:"):
+        notify(task + ": " + needs[4:].strip())
+    print(json.dumps({"task": task, "changed": sorted(changed)}, ensure_ascii=False))
+
+
+def own_task(db, task):
+    if task:
+        return fetch(db, task)
+    pane = os.environ.get("HERDR_PANE_ID")
+    if not pane:
+        raise UsageError("HERDR_PANE_ID がなく、依頼を特定できない。--task <名前> を付ける")
+    rows = [dict(r) for r in db.execute("SELECT * FROM tasks WHERE pane = ? ORDER BY task", (pane,))]
+    active = [r for r in rows if r["state"] != "closed"]
+    if len(active) > 1:
+        raise UsageError("pane %s の依頼が複数ある: %s。--task <名前> を付ける" % (pane, ", ".join(r["task"] for r in active)))
+    if active:
+        return active[0]
+    if rows:
+        raise UsageError("pane %s の依頼は終わっている: %s（続けるなら cos-status resume <名前>）"
+                         % (pane, ", ".join(r["task"] for r in rows)))
+    raise UsageError("pane %s の依頼がない。--task <名前> を付ける" % pane)
+
+
+def needs_of(who, text):
+    text = re.sub(r"^%s:" % who, "", text.strip()).strip()
+    if not text:
+        raise UsageError("内容が空")
+    return who + ": " + text
+
+
+def cmd_need(db, a):
+    fields = {"state": "waiting", "needs": needs_of(a.who, a.text)}
+    update(db, lambda: own_task(db, a.task), lambda old: fields)
+
+
+def cmd_back(db, a):
+    update(db, lambda: own_task(db, a.task), lambda old: {"state": "working"})
+
+
+def cmd_pr(db, a):
+    added = parse(["prs=" + ",".join(a.numbers)])["prs"]
+    if not added:
+        raise UsageError("PR の番号がない")
+    update(db, lambda: own_task(db, a.task), lambda old: parse(["prs=%s,%s" % (old["prs"] or "", added)]))
+
+
+def cmd_done(db, a):
+    if not a.result.strip():
+        raise UsageError("結果が空")
+
+    def build(old):
+        if not a.you and not old["prs"]:
+            raise UsageError('PR が登録されていない。cos-status pr <番号> で登録するか、--you "<利用者がやること>" を付ける')
+        return {"state": "review", "needs": needs_of("you", a.you or "PR のレビュー"), "result": a.result.strip()}
+    update(db, lambda: own_task(db, a.task), build)
+
+
+def cmd_resume(db, a):
+    fields = parse(a.pairs)
+    if "state" in fields or "needs" in fields:
+        raise UsageError("resume は state=working にする。state と needs は指定しない")
+    fields.update(state="working", needs="", result="")
+    with Tx(db):
+        old = fetch(db, a.task)
+        write(db, a.task, old, fields, writer(old))
+        row = fetch(db, a.task)
+    show(row)
+
+
+def notify(text):
+    _, err = run(["herdr", "notification", "show", text, "--sound", "request"], 10)
+    if err:
+        print("通知できなかった: " + err, file=sys.stderr)
+
+
+def lines(result):
+    parts = []
+    for k, v in result.items():
+        body = "[\n  " + ",\n  ".join(json.dumps(x, ensure_ascii=False) for x in v) + "\n ]" if isinstance(v, list) and v \
+            else json.dumps(v, ensure_ascii=False)
+        parts.append(" %s: %s" % (json.dumps(k), body))
+    print("{\n" + ",\n".join(parts) + "\n}")
+
+
+def show(row):
+    print(json.dumps({k: v for k, v in dict(row).items() if v}, ensure_ascii=False, indent=1))
+
+
+def cmd_get(db, a):
+    show(fetch(db, a.task))
+
+
+def herdr_agents():
+    out, err = run(["herdr", "agent", "list"], 15)
+    if err:
+        return None, "herdr: " + err
+    try:
+        return {x["pane_id"]: x["agent_status"] for x in json.loads(out)["result"]["agents"]}, None
+    except (ValueError, KeyError, TypeError) as e:
+        return None, "herdr: 出力を読めない %r" % e
+
+
+PR_QUERY = """pr%s: pullRequest(number: %s) { number state isDraft headRefOid headRefName baseRefName
+ mergeable reviewDecision reviewThreads(first: 100) { nodes { isResolved } }
+ commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }"""
+
+
+def gh_auth(*args):
+    """gh auth token は更新の途中で止めると認証情報を失うので、待ちきれなくても殺さず、Ctrl-C も届かないようにする。"""
+    env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+    try:
+        p = subprocess.Popen(["gh", "auth"] + list(args) + ["--hostname", "github.com"], env=env, start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        out, err = p.communicate(timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, str(e)
+    return (out, None) if p.returncode == 0 else (None, "gh auth %s: %s" % (args[0], err.strip()[:300]))
+
+
+def gh_logins():
+    out, err = gh_auth("status", "--json", "hosts")
+    if err:
+        return None, err
+    try:
+        found = json.loads(out)["hosts"].get("github.com") or []
+        return [x["login"] for x in sorted(found, key=lambda x: not x["active"])], None
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        return None, "gh auth status: 出力を読めない %r" % e
+
+
+def gh_query(query, login):
+    """login のトークンで問い合わせ、(repository, エラー, 見えないか) を返す。login が None なら gh に任せる。"""
+    env, token = dict(os.environ), None
+    if login:
+        out, err = gh_auth("token", "--user", login)
+        token = (out or "").strip()
+        if err or not token:
+            return None, err or "gh auth token: 空の応答", False
+        env["GH_TOKEN"] = token
+    try:
+        p = subprocess.run(["gh", "api", "graphql", "-f", "query=" + query], env=env, timeout=60,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, str(e), False
+    try:
+        reply = json.loads(p.stdout)
+        repository = (reply.get("data") or {}).get("repository")
+        hidden = repository is None and any(
+            e.get("type") == "NOT_FOUND" and e.get("path") == ["repository"] for e in reply.get("errors") or [])
+    except (ValueError, TypeError, AttributeError):
+        repository, hidden = None, False
+    if p.returncode == 0 and repository is not None:
+        return repository, None, False
+    err = (p.stderr or p.stdout).strip() or "応答に repository がない"
+    return repository, (err.replace(token, "***") if token else err)[:300], hidden
+
+
+class GitHub:
+    """リポジトリを見られるアカウントを選んで覚える。gh の使用中のアカウントは変えない。"""
+
+    def __init__(self, logins=()):
+        self.logins = dict(logins)
+
+    def query(self, repo, query):
+        known, failures, unseen = self.logins.get(repo), [], None
+        if known:
+            repository, err, hidden = gh_query(query, known)
+            if not hidden and not (err or "").startswith("gh auth token"):
+                return repository, err
+            unseen = err if hidden else None
+        logins, err = gh_logins()
+        if err:
+            return None, err
+        for login in logins or [None]:
+            if login == known and unseen:
+                continue
+            repository, err, hidden = gh_query(query, login)
+            if repository is not None:
+                if login:
+                    self.logins[repo] = login
+                return repository, err
+            if hidden:
+                unseen = err
+            else:
+                failures.append("%s: %s" % (login, err) if login else err)
+        return None, " / ".join(failures) or unseen
+
+    def prs(self, repo, numbers):
+        owner, _, name = repo.partition("/")
+        repository, err = self.query(repo, "query { repository(owner: %s, name: %s) { %s } }" % (
+            json.dumps(owner), json.dumps(name), " ".join(PR_QUERY % (n, n) for n in numbers)))
+        if err:
+            return {}, "github %s: %s" % (repo, err)
+        try:
+            prs = {}
+            for p in repository.values():
+                commit = p["commits"]["nodes"][0]["commit"] if p["commits"]["nodes"] else {}
+                prs[p["number"]] = {
+                    "state": p["state"], "head": p["headRefOid"][:7], "branch": p["headRefName"],
+                    "base": p["baseRefName"], "mergeable": p["mergeable"], "review": p["reviewDecision"] or "",
+                    "threads": sum(not t["isResolved"] for t in p["reviewThreads"]["nodes"]),
+                    "ci": (commit.get("statusCheckRollup") or {}).get("state") or "NONE"}
+            return prs, None
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            return {}, "github %s: 出力を読めない %r" % (repo, e)
+
+
+def saved_logins(db):
+    return {r["repo"]: r["login"] for r in db.execute("SELECT repo, login FROM gh_accounts")}
+
+
+def open_tasks(db):
+    rows = [dict(r) for r in db.execute("SELECT * FROM tasks WHERE state != 'closed' ORDER BY updated_at DESC")]
+    wanted = {}
+    for r in rows:
+        for n in (r["prs"] or "").split(","):
+            if n:
+                wanted.setdefault(r["repo"], {}).setdefault(int(n), []).append(r["task"])
+    return rows, wanted
+
+
+def sync(db):
+    rows, wanted = open_tasks(db)
+    live, errors, saved = {}, [], saved_logins(db)
+    hub = GitHub(saved)
+    for repo, numbers in wanted.items():
+        prs, err = hub.prs(repo, sorted(numbers))
+        live[repo] = prs
+        if err:
+            errors.append(err)
+    with Tx(db):
+        for repo, login in hub.logins.items():
+            if saved.get(repo) != login:
+                db.execute("INSERT OR REPLACE INTO gh_accounts VALUES (?,?)", (repo, login))
+        for repo, prs in live.items():
+            for n, p in prs.items():
+                snap = {k: p[k] for k in ("state", "head", "base", "review", "threads", "ci")}
+                seen = db.execute("SELECT snapshot FROM pr_seen WHERE repo = ? AND number = ?", (repo, n)).fetchone()
+                before = json.loads(seen["snapshot"]) if seen else None
+                if before == snap:
+                    continue
+                db.execute("INSERT OR REPLACE INTO pr_seen VALUES (?,?,?)", (repo, n, json.dumps(snap)))
+                for task in wanted[repo][n] if before else ():
+                    for k in snap:
+                        if snap[k] != before.get(k):
+                            db.execute("INSERT INTO events (at, task, who, field, old, new) VALUES (?,?,?,?,?,?)",
+                                       (now(), task, "github", "#%d %s" % (n, k), str(before.get(k)), str(snap[k])))
+    return rows, live, errors
+
+
+def pr_view(prs):
+    flags, open_ = [], {n: p for n, p in prs.items() if p["state"] == "OPEN"}
+    merged = [n for n, p in prs.items() if p["state"] == "MERGED"]
+    merged_branches = {prs[n]["branch"]: n for n in merged}
+    pick = lambda test: [n for n, p in open_.items() if test(p)]
+    for label, nums in (
+        ("CI 失敗", pick(lambda p: p["ci"] in ("FAILURE", "ERROR"))),
+        ("コンフリクト", pick(lambda p: p["mergeable"] == "CONFLICTING")),
+        ("未解決のコメント", pick(lambda p: p["threads"])),
+        ("変更の依頼", pick(lambda p: p["review"] == "CHANGES_REQUESTED")),
+        ("マージ済みのブランチが base のまま", pick(lambda p: p["base"] in merged_branches)),
+        ("マージせずに閉じた", [n for n, p in prs.items() if p["state"] == "CLOSED"])):
+        if nums:
+            flags.append(label + ": " + ", ".join("#%d" % n for n in nums))
+    if prs and len(merged) == len(prs):
+        flags.append("すべての PR がマージ済み。片付けて closed にする")
+    view = {"open": sorted(open_), "merged": merged,
+            "ci_ok": len(pick(lambda p: p["ci"] == "SUCCESS")),
+            "ci_running": pick(lambda p: p["ci"] in ("PENDING", "EXPECTED")),
+            "approved": pick(lambda p: p["review"] == "APPROVED")}
+    return {k: v for k, v in view.items() if v}, flags
+
+
+def agent_flags(row, agents):
+    if agents is None or row["state"] not in ("working", "waiting"):
+        return []
+    needs, status = row["needs"] or "", agents.get(row["pane"])
+    if status is None:
+        return ["agent がいない（pane %s）" % (row["pane"] or "未記録")]
+    if status == "blocked" and not needs.startswith("you:"):
+        return ["ダイアログで止まっている"]
+    if status in IDLE and row["state"] == "working":
+        return ["working のまま止まっている"]
+    if status == "working" and needs.startswith("you:"):
+        return ["動いているのに needs が you のまま"]
+    return []
+
+
+def summarize(rows, live, agents):
+    out = []
+    for r in rows:
+        prs = {int(n): live[r["repo"]][int(n)] for n in (r["prs"] or "").split(",")
+               if n and int(n) in live.get(r["repo"], {})}
+        view, flags = pr_view(prs) if prs else ({}, [])
+        flags = agent_flags(r, agents) + flags
+        needs = r["needs"] or ""
+        item = {"task": r["task"], "repo": r["repo"].split("/")[-1], "state": r["state"], "needs": needs,
+                "flags": flags, "pr": view or r["prs"], "pane": r["pane"], "note": r["note"], "updated_at": r["updated_at"]}
+        if needs.startswith("you:"):
+            item = dict({"YOU": needs[4:].strip()}, **item)
+            del item["needs"]
+        out.append((0 if "YOU" in item else 1 if flags else 2, {k: v for k, v in item.items() if v}))
+    out.sort(key=lambda x: x[0])
+    return [x[1] for x in out]
+
+
+def cmd_list(db, a):
+    if a.offline:
+        rows, live, errors, agents = open_tasks(db)[0], {}, [], None
+    else:
+        rows, live, errors = sync(db)
+        agents, err = herdr_agents()
+        errors += [err] if err else []
+    result = {"tasks": summarize(rows, live, agents)}
+    if errors:
+        result["errors"] = errors
+    if a.all:
+        result["closed"] = [r["task"] for r in db.execute("SELECT task FROM tasks WHERE state = 'closed' ORDER BY updated_at DESC")]
+    lines(result)
+
+
+def cmd_changes(db, a):
+    errors = [] if a.offline else sync(db)[2]
+    with Tx(db):
+        row = db.execute("SELECT event FROM cursor").fetchone()
+        since = a.since if a.since is not None else (row["event"] if row else 0)
+        events = [dict(e) for e in db.execute("SELECT * FROM events WHERE id > ? ORDER BY id", (since,))]
+        last = events[-1]["id"] if events else since
+        if a.since is None and not a.peek:
+            db.execute("INSERT OR REPLACE INTO cursor VALUES (1, ?)", (last,))
+    shown = ["%s %s [%s] %s: %s → %s" % (e["at"][5:16], e["task"], e["who"], e["field"], e["old"] or "-", e["new"] or "-")
+             for e in events if a.mine or e["who"] != "cos"]
+    result = {"since": since, "last": last, "changes": shown}
+    if errors:
+        result["errors"] = errors
+    lines(result)
+
+
+def cmd_wait(db, a):
+    start, quiet_since, notified, last = time.time(), None, False, None
+    while True:
+        row = fetch(db, a.task)
+        if row["state"] in ("review", "hold", "closed"):
+            return finish(row, row["state"], 0)
+        agents, _ = herdr_agents()
+        status = agents.get(row["pane"], "missing") if agents is not None else "unknown"
+        mine = (row["needs"] or "").startswith("you:")
+        if status == "blocked" and not mine:
+            if not notified:
+                notify(a.task + " が回答待ちです")
+            notified = True
+        elif status != "blocked":
+            notified = False
+        key = (status, row["updated_at"])
+        if key != last:
+            last, quiet_since = key, time.time()
+        limit = a.grace if row["state"] == "working" else a.stall
+        if status in IDLE + ("missing",) and not (mine and status != "missing") and time.time() - quiet_since >= limit:
+            return finish(row, "agent-missing" if status == "missing" else "stalled", 2)
+        if time.time() - start >= a.timeout:
+            return finish(row, "timeout", 3)
+        time.sleep(a.interval)
+
+
+def finish(row, why, code):
+    keep = ("task", "state", "needs", "prs", "result", "worktree", "tab", "pane")
+    print(json.dumps(dict({"wake": why}, **{k: row[k] for k in keep if row[k]}), ensure_ascii=False, indent=1))
+    return code
+
+
+SECTIONS = (("you", "あなたの対応が必要"), ("working", "作業中"), ("waiting", "待ち"), ("review", "レビュー"), ("hold", "保留"))
+LABELS = dict(SECTIONS)
+STYLES = {"title": "1", "you": "1;33", "name": "1", "dim": "2", "alert": "31", "": ""}
+PLAIN = {"title": "依頼の一覧", "sections": LABELS, "head": "■ %s（%d）", "you": "→ あなた: ", "next": "→ ", "flag": "! "}
+DOPA = {"title": "🎮 依頼バトル 🎮", "head": "%s ×%d", "you": "👉 キミの番: ", "next": "💨 ", "flag": "🚨 ",
+        "sections": {"you": "🔥 キミの出番！！ 🔥", "working": "⚡ 爆速で作業中 ⚡", "waiting": "⏳ チャージ中",
+                     "review": "👀 レビュー待ち", "hold": "💤 おやすみ中"}}
+RAINBOW = (196, 202, 208, 214, 220, 190, 118, 48, 51, 39, 63, 99, 135, 171, 207, 199)
+
+FIRE = (196, 202, 208, 214, 220, 226, 220, 214, 208, 202)
+EMBER = (52, 94, 58, 22, 23, 24, 17, 54, 53, 89)
+
+
+def plain(text):
+    return "".join(c for c in " ".join(str(text).split()) if unicodedata.category(c)[0] != "C")
+
+
+def char_width(c):
+    return 0 if unicodedata.category(c) in ("Mn", "Me") else 2 if unicodedata.east_asian_width(c) in "WF" else 1
+
+
+def text_width(text):
+    return sum(map(char_width, text))
+
+
+def wrap(text, width, indent=""):
+    out, line = [], ""
+    for c in text:
+        if line.strip() and text_width(line + c) > width:
+            head, sep, tail = line.rpartition(" ")
+            if c != " " and sep and head.strip() and c.isascii():
+                line = indent + tail
+            else:
+                head, line = line, indent
+            out.append(head.rstrip())
+            if c == " ":
+                continue
+        line += c
+    return out + [line.rstrip()] if line.strip() else out
+
+
+def ago(at):
+    sec = max(0, int(time.time() - at))
+    for size, unit in ((86400, "日"), (3600, "時間"), (60, "分")):
+        if sec >= size:
+            return "%d%s前" % (sec // size, unit)
+    return "1分以内"
+
+
+def clock(at):
+    t = datetime.datetime.fromtimestamp(at)
+    return t.strftime("%H:%M" if t.date() == datetime.date.today() else "%m/%d %H:%M")
+
+
+def pr_lines(row, item, live):
+    numbers = [int(n) for n in (row["prs"] or "").split(",") if n]
+    if not numbers:
+        return ["PR なし"]
+    known = live.get(row["repo"], {})
+    view = item["pr"] if isinstance(item["pr"], dict) else {}
+    open_, parts = view.get("open", []), ["PR %d本" % len(numbers)]
+    missing = [n for n in numbers if n not in known]
+    if open_:
+        parts.append("open %d（%s）" % (len(open_), " ".join("#%d" % n for n in open_)))
+        with_ci = [n for n in open_ if known[n]["ci"] != "NONE"]
+        parts.append("CI 成功 %d/%d" % (view.get("ci_ok", 0), len(with_ci)) if with_ci else "CI なし")
+        if view.get("ci_running"):
+            parts.append("CI 実行中 " + " ".join("#%d" % n for n in view["ci_running"]))
+        parts.append("承認 %d/%d" % (len(view.get("approved", [])), len(open_)))
+    if view.get("merged"):
+        parts.append("マージ済み %d" % len(view["merged"]))
+    if missing:
+        parts.append("GitHub 未取得 " + " ".join("#%d" % n for n in missing))
+    out = [" · ".join(parts)]
+    urls = open_ + missing
+    if "YOU" in item and len(urls) <= 3:
+        out += ["https://github.com/%s/pull/%d" % (row["repo"], n) for n in urls]
+    return out
+
+
+def render(rows, live, agents, status, width, look=PLAIN, extra=(), usage=()):
+    out = [[("title", x)] for x in wrap(look["title"] + "  " + clock(time.time()), width)]
+    for style, text in extra:
+        out += [[(style, x)] for x in wrap(plain(text), width, "  ")]
+    for bad, text in status:
+        out += [[("alert" if bad else "dim", x)] for x in wrap(plain(text), width, "  ")]
+    out += usage
+    items = summarize(rows, live, agents)
+    by_name = {r["task"]: r for r in rows}
+    if not items:
+        out += [[], [("dim", "進行中の依頼はない")]]
+    for key, _ in SECTIONS:
+        group = [i for i in items if ("you" if "YOU" in i else i["state"]) == key]
+        if not group:
+            continue
+        style = "you" if key == "you" else "title"
+        out += [[]] + [[(style, x)] for x in wrap(look["head"] % (look["sections"][key], len(group)), width)]
+        for item in group:
+            row, name = by_name[item["task"]], item["task"]
+            updated = datetime.datetime.strptime(row["updated_at"], "%Y-%m-%dT%H:%M:%S%z").timestamp()
+            meta = " · ".join((item.get("repo", "repo なし"), LABELS[row["state"]], "pane " + (row["pane"] or "なし"),
+                               "更新 %s（%s）" % (clock(updated), ago(updated))))
+            if text_width("  " + name + "  " + meta) <= width:
+                out.append([("name", "  " + name), ("dim", "  " + meta)])
+            else:
+                out += [[("name", x)] for x in wrap("  " + name, width, "  ")]
+                out += [[("dim", x)] for x in wrap("    " + meta, width, "    ")]
+            if "YOU" in item:
+                out += [[("you", x)] for x in wrap("    " + look["you"] + plain(item["YOU"]), width, "      ")]
+            else:
+                text = item.get("needs") or ("ワーカーが作業中" if key == "working" else "未記入")
+                out += [[("", x)] for x in wrap("    " + look["next"] + plain(text), width, "      ")]
+            for text in pr_lines(row, item, live):
+                out += [[("dim", x)] for x in wrap("    " + text, width, "      ")]
+            for flag in item.get("flags", []):
+                out += [[("alert", x)] for x in wrap("    " + look["flag"] + plain(flag), width, "      ")]
+    return out
+
+
+def paint_bar(bar, hot, at):
+    """棒は、使った分を流れる虹（80%以上は炎）と走る光、残りを暗い虹で塗る。"""
+    colors, light = FIRE if hot else RAINBOW, int(at * 14) % (len(bar) + 14)
+    return "".join("\x1b[1;38;5;%dm%s" % (
+        EMBER[(i // 2 - int(at * 5)) % len(EMBER)] if c == "░" else 231 if i in (light, light - 1)
+        else colors[(i - int(at * 12)) % len(colors)], c) for i, c in enumerate(bar))
+
+
+def paint_dopa(line, row, at):
+    """文字は変えず、色だけを時刻で動かす。点滅は1秒に1回までにする。"""
+    out, col = [], 0
+    for style, text in ((s, t) for s, whole in line for t in re.split("([█░]+)", whole) if t):
+        if text[0] in "█░":
+            out.append(paint_bar(text, style == "alert", at))
+            col += len(text)
+        elif style == "alert" and re.match(r" *\d+%", text):
+            value, rest = re.match(r"( *\d+%)(.*)", text).groups()
+            out.append("\x1b[%sm%s\x1b[0;1;38;5;208m%s" % ("1;97;41" if int(at * 2) % 2 else "1;91", value, rest))
+            col += text_width(text)
+        elif style in ("title", "name"):
+            for c in text:
+                out.append("\x1b[1;38;5;%dm%s" % (RAINBOW[(col // 2 + row - int(at * 8)) % len(RAINBOW)], c))
+                col += char_width(c)
+        else:
+            code = ("1;30;43" if int(at * 2) % 2 else "1;33") if style == "you" else {"dim": "36", "alert": "1;91"}.get(style, "97")
+            out.append("\x1b[%sm%s" % (code, text))
+            col += text_width(text)
+        out.append("\x1b[0m")
+    return "".join(out)
+
+
+class Party:
+    """前の表示との差から実況を作る。起動後に初めて取れた値では騒がない。"""
+
+    SECONDS = 4
+
+    def __init__(self):
+        self.before, self.news, self.combo = None, [], 0
+
+    def watch(self, rows, live):
+        now_ = {}
+        for r in rows:
+            known = live.get(r["repo"], {})
+            prs = {int(n): known[int(n)] for n in (r["prs"] or "").split(",") if n and int(n) in known}
+            now_[r["task"]] = {"state": r["state"], "you": r["needs"] if (r["needs"] or "").startswith("you:") else "", "prs": prs}
+        for task, old in (self.before or {}).items():
+            new = now_.get(task)
+            if new is None:
+                self.cheer("🏆 %s クリア！！" % task)
+                continue
+            if new["you"] and new["you"] != old["you"]:
+                self.say("🔔 %s がキミを呼んでる！" % task)
+            if new["state"] == "review" != old["state"]:
+                self.cheer("🏁 %s レビュー突入！" % task)
+            for n, p in new["prs"].items():
+                was = old["prs"].get(n)
+                for key, value, text in (("state", "MERGED", "🎉 #%d マージ！！"), ("review", "APPROVED", "💮 #%d 承認ゲット！"),
+                                         ("ci", "SUCCESS", "✅ #%d CI 突破！")):
+                    if was and p[key] == value != was[key]:
+                        self.cheer(text % n)
+        self.before = now_
+        prs = {(r["repo"], n): p for r in rows for n, p in now_[r["task"]]["prs"].items()}.values()
+        merged = sum(p["state"] == "MERGED" for p in prs)
+        approved = sum(p["state"] == "OPEN" and p["review"] == "APPROVED" for p in prs)
+        score = merged * 100 + approved * 50
+        gauge = score % 500 // 50
+        self.news = [x for x in self.news if x[0] > time.monotonic()]
+        return [("title", "SCORE %d · Lv.%d %s" % (score, score // 500 + 1, "█" * gauge + "░" * (10 - gauge))),
+                ("name", "💎 マージ %d · 💮 承認 %d · 🔥 コンボ %d" % (merged, approved, self.combo)),
+                ("you", " ".join(x[1] for x in self.news[-3:])) if self.news else ("dim", "✨ 次の当たりを待て… ✨")]
+
+    def say(self, text):
+        self.news.append((time.monotonic() + self.SECONDS, text))
+
+    def cheer(self, text):
+        self.combo += 1
+        self.say(text)
+
+
+def paint(line, color):
+    return "".join("\x1b[%sm%s\x1b[0m" % (STYLES[s], t) if color and s else t for s, t in line)
+
+
+class Feed:
+    """fn を裏で呼び、失敗しても前に取れた値を残す。"""
+
+    def __init__(self, interval):
+        self.interval, self.value, self.at, self.error = interval, None, None, None
+        self.tried, self.key, self.thread = None, None, None
+
+    def poll(self, fn, key=None, force=False, block=False):
+        if self.thread and self.thread.is_alive():
+            return
+        if not force and self.tried is not None and key == self.key and time.monotonic() - self.tried < self.interval:
+            return
+        self.tried, self.key = time.monotonic(), key
+        self.thread = threading.Thread(target=self.load, args=(fn,), daemon=True)
+        self.thread.start()
+        if block:
+            self.thread.join()
+
+    def load(self, fn):
+        value, self.error = fn()
+        if self.error is None:
+            self.value, self.at = value, time.time()
+
+    def status(self, name):
+        if self.error:
+            return True, "%s: 取得に失敗。%s（%s）" % (
+                name, "%s（%s）の内容を表示" % (clock(self.at), ago(self.at)) if self.at else "まだ取れていない", self.error)
+        return False, "%s: %s" % (name, "%s（%s）時点" % (clock(self.at), ago(self.at)) if self.at else "取得中")
+
+
+def claude_usage():
+    """statusline がセッションごとに控えた使用量から、枠ごとに一番後に受け取ったものを選ぶ。
+
+    使用率は枠の途中で下がることがあり、止まったセッションは古い値を後から書く。
+    そのため、値の大小やファイルの更新時刻では選ばない。
+    """
+    folder, found, broken = os.path.join(HOME, "usage"), {"current": [], "weekly": []}, None
+    try:
+        names = [n for n in os.listdir(folder) if n.endswith(".json")]
+    except FileNotFoundError:
+        names = []
+    except OSError as e:
+        return None, str(e)
+    for name in names:
+        path = os.path.join(folder, name)
+        try:
+            with open(path) as f:
+                data = json.load(f)
+            at, written = data.get("at"), os.path.getmtime(path)
+            for label, key in (("current", "five_hour"), ("weekly", "seven_day")):
+                if data.get(key):
+                    w = {"used": data[key]["used_percentage"], "resets": data[key]["resets_at"], "at": at, "sure": bool(data.get("sure"))}
+                    found[label].append(((at is not None, at or 0, written), w))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            broken = "控えを読めない %r" % e
+    windows = {label: max(x, key=lambda y: y[0])[1] for label, x in found.items() if x}
+    if not windows:
+        return None, broken or "Claude Code がまだ記録していない"
+    # 2つの枠を受け取った時刻が違うときは、画面に出す値のうち古いほうに合わせる。
+    shown = [w for w in windows.values() if w["resets"] > time.time()] or list(windows.values())
+    oldest = min(shown, key=lambda w: (w["at"] is not None, w["at"] or 0))
+    return {"windows": windows, "at": oldest["at"], "sure": all(w["sure"] for w in shown)}, None
+
+
+def codex_usage():
+    try:
+        p = subprocess.Popen(["codex", "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, universal_newlines=True)
+    except OSError as e:
+        return None, str(e)
+    timer = threading.Timer(20, p.kill)
+    timer.start()
+
+    def send(*messages):
+        for m in messages:
+            p.stdin.write(json.dumps(m) + "\n")
+        p.stdin.flush()
+
+    try:
+        send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "cos-status", "version": "1"}}})
+        for line in p.stdout:
+            reply = json.loads(line)
+            if "error" in reply:
+                return None, str(reply["error"].get("message"))
+            if reply.get("id") == 1:
+                send({"method": "initialized"}, {"id": 2, "method": "account/rateLimits/read"})
+            elif reply.get("id") == 2:
+                limits = reply["result"]["rateLimits"]
+                windows = {label: {"used": limits[key]["usedPercent"], "resets": limits[key]["resetsAt"]}
+                           for label, key in (("current", "primary"), ("weekly", "secondary")) if limits.get(key)}
+                return {"windows": windows, "at": time.time(), "sure": True}, None
+        return None, "応答がない"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        return None, "出力を読めない %r" % e
+    finally:
+        timer.cancel()
+        p.kill()
+        p.wait()
+
+
+def usage_cell(window, bar, until):
+    if not window:
+        return "dim", "   -"
+    if window["resets"] and window["resets"] <= time.time():
+        return "dim", "リセット済み" if until else "戻った"
+    filled = min(bar if window["used"] >= 100 else max(0, bar - 1), max(0, int(window["used"] * bar / 100 + 0.5)))
+    text = ("█" * filled + "░" * (bar - filled) + " " if bar else "") + "%3d%%" % window["used"]
+    if until and window["resets"]:
+        text += " ~" + clock(window["resets"])
+    return "alert" if window["used"] >= 80 else "", text
+
+
+def usage_lines(feeds, width, bars=(10, 5)):
+    """列の幅を固定して左右に並べる。入らなければ、棒、時刻の順に省く。"""
+    for bar, until in [(b, True) for b in bars] + [(0, True), (5, False), (0, False)]:
+        column = max(6, (bar + 1 if bar else 0) + 4 + (13 if until else 0))
+        if 8 + column * len(feeds) + 2 * (len(feeds) - 1) <= width:
+            break
+    else:
+        return [[("dim", x)] for name, feed in feeds for label in ("current", "weekly")
+                for x in wrap("%s %s %s" % (name, label, usage_cell((feed.value or {"windows": {}})["windows"].get(label), 0, False)[1].strip()),
+                              width, "  ")]
+
+    def row(label, cells):
+        out = [("dim", "%-8s" % label)]
+        for i, (style, text) in enumerate(cells):
+            out.append((style, text + " " * (column - text_width(text) + 2 if i < len(cells) - 1 else 0)))
+        return out
+
+    heads = []
+    for name, feed in feeds:
+        age = name
+        if feed.value:
+            at = feed.value["at"]
+            age = "%s（%s）" % (name, "時刻不明" if at is None else ("" if feed.value["sure"] else "約") + ago(at))
+        heads.append(("", age if text_width(age) <= column else name))
+    out = [row("", heads)]
+    for label in ("current", "weekly"):
+        out.append(row(label, [usage_cell((feed.value or {"windows": {}})["windows"].get(label), bar, until) for _, feed in feeds]))
+    for name, feed in feeds:
+        if feed.error:
+            out += [[("dim", x)] for x in wrap(plain(feed.status(name)[1]), width, "  ")]
+    return out
+
+
+class Board:
+    def __init__(self, interval, github_interval, usage_interval, dopa):
+        self.usage = ("Claude", Feed(interval), claude_usage), ("Codex", Feed(usage_interval), codex_usage)
+        self.dopa, self.party = dopa, Party()
+        self.github_interval = github_interval
+        self.db, self.herdr, self.repos = Feed(interval), Feed(interval), {}
+        self.hub = GitHub()
+
+    def read_db(self):
+        # 読み取り専用で開き、画面からは記録も cursor も書かない。
+        try:
+            db = sqlite3.connect("file:%s?mode=ro" % urllib.parse.quote(os.path.join(HOME, "status.db")), uri=True, timeout=5)
+            try:
+                db.row_factory = sqlite3.Row
+                self.recall(db)
+                return open_tasks(db), None
+            finally:
+                db.close()
+        except sqlite3.Error as e:
+            return None, str(e)
+
+    def recall(self, db):
+        try:
+            for repo, login in saved_logins(db).items():
+                self.hub.logins.setdefault(repo, login)
+        except sqlite3.OperationalError:
+            pass  # 表は書き込みのコマンドが作る。まだなければ、この画面で選んだものだけを使う。
+
+    def poll(self, force=False, block=False):
+        self.db.poll(self.read_db, force=force, block=block)
+        self.herdr.poll(herdr_agents, force=force, block=block)
+        for _, feed, fn in self.usage:
+            feed.poll(fn, force=force)
+        for repo, numbers in self.wanted().items():
+            numbers = tuple(sorted(numbers))
+            feed = self.repos.setdefault(repo, Feed(self.github_interval))
+            feed.poll(lambda repo=repo, numbers=numbers: self.hub.prs(repo, numbers), numbers, force, block)
+        if block:
+            for _, feed, _ in self.usage:
+                feed.thread.join()
+
+    def wanted(self):
+        return self.db.value[1] if self.db.value else {}
+
+    def frame(self, width):
+        repos = {repo: self.repos[repo] for repo in self.wanted() if repo in self.repos}
+        status = [self.db.status("依頼"), self.herdr.status("herdr")]
+        status = [s for s in status if s[0] or "取得中" in s[1]]
+        status += [feed.status("GitHub " + repo.split("/")[-1]) for repo, feed in repos.items()]
+        live = {repo: feed.value or {} for repo, feed in repos.items()}
+        rows = self.db.value[0] if self.db.value else []
+        usage = usage_lines([(name, feed) for name, feed, _ in self.usage], width,
+                            (30, 25, 20, 15, 10, 5) if self.dopa else (10, 5))
+        if not self.dopa:
+            return render(rows, live, self.herdr.value, status, width, usage=usage)
+        extra = self.party.watch(rows, live) if self.db.value else []
+        return render(rows, live, self.herdr.value, status, width, DOPA, extra, usage)
+
+
+def cmd_ui(_, a):
+    board = Board(a.interval, a.github, a.usage, a.dopa)
+    if a.once or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        board.poll(block=True)
+        for i, line in enumerate(board.frame(shutil.get_terminal_size().columns - 1)):
+            print(paint_dopa(line, i, 0) if a.dopa and sys.stdout.isatty() else paint(line, sys.stdout.isatty()))
+        return 0 if board.db.value else 1
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: sys.exit(0))
+    try:
+        tty.setcbreak(fd)
+        sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?7l")
+        screen(board, fd)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        sys.stdout.write("\x1b[?7h\x1b[?25h\x1b[?1049l")
+        sys.stdout.flush()
+
+
+def screen(board, fd):
+    top, drawn, force, body, built = 0, None, False, [], None
+    while True:
+        board.poll(force)
+        force = False
+        size = os.get_terminal_size(sys.stdout.fileno())
+        width, height = max(size.columns - 1, 8), max(size.lines - 1, 1)
+        if built is None or built[0] != size or time.monotonic() - built[1] >= 0.5:
+            body, built = board.frame(width), (size, time.monotonic())
+        last = max(0, len(body) - height)
+        top = min(top, last)
+        shown = list(enumerate(body))[top:top + height]
+        page = [paint_dopa(x, i, time.monotonic()) if board.dopa else paint(x, True) for i, x in shown]
+        foot = ("↑↓ %d/%d · " % (top + 1, last + 1) if last else "") + "q 終了 · r 更新 · d " + ("ふつう" if board.dopa else "ドパガキ")
+        page += [""] * (height - len(page)) + [paint([("dim", x)], True) for x in wrap(foot, width)[:1]]
+        if (page, size) != drawn:
+            drawn = (page, size)
+            sys.stdout.write("\x1b[H" + "\r\n".join(x + "\x1b[K" for x in page) + "\x1b[J")
+            sys.stdout.flush()
+        if not select.select([fd], [], [], 0.125 if board.dopa else 0.5)[0]:
+            continue
+        keys = os.read(fd, 64).decode("utf-8", "ignore")
+        if not keys or "q" in keys:
+            return
+        force = "r" in keys
+        if keys.count("d") % 2:
+            board.dopa, board.party, built = not board.dopa, Party(), None
+        page_keys = keys.count(" ") + keys.count("\x1b[6~") - keys.count("\x1b[5~")
+        line_keys = sum(keys.count(k) for k in ("j", "\x1b[B", "\x1bOB")) - sum(keys.count(k) for k in ("k", "\x1b[A", "\x1bOA"))
+        top = max(0, min(last, top + line_keys + page_keys * max(height - 1, 1)))
+
+
+def own(parser):
+    parser.add_argument("--task", metavar="名前", help="省くと HERDR_PANE_ID の pane の依頼")
+    return parser
+
+
+def main():
+    p = argparse.ArgumentParser(prog="cos-status", description="依頼の状況を読み書きする。項目: " + ", ".join(FIELDS)
+                                + "。state: " + ", ".join(STATES))
+    s = p.add_subparsers(dest="cmd", required=True)
+    for name, fn, text in (("new", cmd_new, "依頼を作る"), ("set", cmd_set, "項目を変える"),
+                           ("resume", cmd_resume, "working に戻して続ける")):
+        q = s.add_parser(name, help=text)
+        q.add_argument("task")
+        q.add_argument("pairs", nargs="*", metavar="項目=値")
+        q.set_defaults(fn=fn)
+    for name, who, text in (("ask", "you", "利用者に聞く（通知も出る）"), ("ci", "ci", "CI を待つ"), ("codex", "codex", "Codex を待つ")):
+        q = own(s.add_parser(name, help="ワーカー用: " + text))
+        q.add_argument("text", metavar="内容")
+        q.set_defaults(fn=cmd_need, who=who)
+    own(s.add_parser("back", help="ワーカー用: 作業に戻る")).set_defaults(fn=cmd_back)
+    q = own(s.add_parser("pr", help="ワーカー用: PR を登録に足す"))
+    q.add_argument("numbers", nargs="+", metavar="番号")
+    q.set_defaults(fn=cmd_pr)
+    q = own(s.add_parser("done", help="ワーカー用: 終えて利用者の確認に回す"))
+    q.add_argument("result", metavar="結果")
+    q.add_argument("--you", metavar="やること", help="利用者がやること。省くと「PR のレビュー」")
+    q.set_defaults(fn=cmd_done)
+    q = s.add_parser("ui", help="一覧の画面を開いたままにする（読み取りだけ）")
+    q.add_argument("--interval", type=float, default=5, help="依頼と agent を読み直す秒数")
+    q.add_argument("--github", type=float, default=60, help="GitHub に問い合わせる秒数")
+    q.add_argument("--usage", type=float, default=120, help="Codex に使用量を問い合わせる秒数")
+    q.add_argument("--once", action="store_true", help="1回だけ出して終わる")
+    q.add_argument("--dopa", action="store_true", help="派手な見た目で始める（画面では d で切り替え）")
+    q.set_defaults(fn=cmd_ui)
+    q = s.add_parser("get", help="1件を全部出す")
+    q.add_argument("task")
+    q.set_defaults(fn=cmd_get)
+    q = s.add_parser("list", help="GitHub・herdr と突き合わせて一覧を出す")
+    q.add_argument("--all", action="store_true", help="終わった依頼の名前も出す")
+    q.add_argument("--offline", action="store_true")
+    q.set_defaults(fn=cmd_list)
+    q = s.add_parser("changes", help="前回から変わった分を出す")
+    q.add_argument("--peek", action="store_true", help="読んだ位置を進めない")
+    q.add_argument("--since", type=int, help="この番号より後を出し直す")
+    q.add_argument("--mine", action="store_true", help="CoS の書き込みも出す")
+    q.add_argument("--offline", action="store_true")
+    q.set_defaults(fn=cmd_changes)
+    q = s.add_parser("wait", help="完了か異常まで待つ")
+    q.add_argument("task")
+    q.add_argument("--grace", type=float, default=180, help="working のまま止まったとみなす秒数")
+    q.add_argument("--stall", type=float, default=3600, help="waiting のまま止まったとみなす秒数")
+    q.add_argument("--timeout", type=float, default=7200)
+    q.add_argument("--interval", type=float, default=5)
+    q.set_defaults(fn=cmd_wait)
+    a = p.parse_args()
+    try:
+        return a.fn(None if a.fn is cmd_ui else connect(), a) or 0
+    except UsageError as e:
+        print("cos-status: %s" % e, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
