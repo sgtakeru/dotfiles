@@ -51,6 +51,13 @@ type = "shell"
 command = "HERDR_SOCKET_PATH=\"${HERDR_SOCKET_PATH:-$HOME/.config/herdr/herdr.sock}\" sewa next"
 description = "Go to the next pane waiting for me"
 
+# CoS（~/cos で動いている agent）の pane に移る
+[[keys.command]]
+key = "prefix+m"
+type = "shell"
+command = '''p=$(herdr agent list | jq -r --arg d "$HOME/cos" 'first(.result.agents[] | select(.cwd == $d) | .pane_id)'); [ -n "$p" ] && herdr agent focus "$p" || herdr notification show "CoS の pane が見つからない"'''
+description = "Go to the CoS pane"
+
 # herdr-file-viewer: prefix+f で split 起動
 [[keys.command]]
 key = "prefix+f"
